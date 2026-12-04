@@ -193,7 +193,7 @@ class AddDesignation(GenericAPIView):
         if role_name in (None, ''):
             return _error_response(request, 'role_name is required.')
 
-        if Designation.objects.filter(role_code=role_code).exists():
+        if Designation.objects.filter(role_code=role_code,og_code=str(request.user.og_code)).exists():
             return _error_response(request, 'Designation with this role_code already exists.')
 
         data = {
@@ -202,6 +202,7 @@ class AddDesignation(GenericAPIView):
             'description': request_data.get('description'),
             'is_active': request_data.get('is_active', True),
             'createdBy': str(request.user.id),
+            'og_code': str(request.user.og_code),
         }
         ser = DesignationSerializer(data=data)
         if ser.is_valid():
@@ -220,7 +221,7 @@ class DesignationList(GenericAPIView):
     permission_classes = (permissions.IsAuthenticated,)
 
     def get(self, request):
-        obj = Designation.objects.filter(is_active=True).order_by('id')
+        obj = Designation.objects.filter(is_active=True,og_code=str(request.user.og_code)).order_by('id')
         ser = DesignationSerializer(obj, many=True)
         response_ = {
             "n": 1,
@@ -239,7 +240,7 @@ class DesignationList(GenericAPIView):
         if id in (None, ''):
             return _error_response(request, 'id is required.')
 
-        obj = Designation.objects.filter(id=id, is_active=True).first()
+        obj = Designation.objects.filter(id=id, is_active=True,og_code=str(request.user.og_code)).first()
         if obj is None:
             return _error_response(request, 'Designation not found.')
         ser = DesignationSerializer(obj)
@@ -265,13 +266,13 @@ class UpdateDesignation(GenericAPIView):
         if id in (None, ''):
             return _error_response(request, 'id is required.')
 
-        obj = Designation.objects.filter(id=id).first()
+        obj = Designation.objects.filter(id=id,og_code=str(request.user.og_code)).first()
         if obj is None:
             return _error_response(request, 'Designation not found.')
 
         role_code = request_data.get('role_code')
         if role_code not in (None, ''):
-            if Designation.objects.filter(role_code=role_code).exclude(id=id).exists():
+            if Designation.objects.filter(role_code=role_code,og_code=str(request.user.og_code)).exclude(id=id).exists():
                 return _error_response(request, 'Designation with this role_code already exists.')
             obj.role_code = role_code
 
@@ -308,11 +309,11 @@ class DeleteDesignation(GenericAPIView):
         if id in (None, ''):
             return _error_response(request, 'id is required.')
 
-        obj = Designation.objects.filter(id=id).first()
+        obj = Designation.objects.filter(id=id,og_code=str(request.user.og_code)).first()
         if obj is None:
             return _error_response(request, 'Designation not found.')
 
-        check_mapping = UserAdmin.objects.filter(role_code=obj.role_code, isActive=True).first()
+        check_mapping = UserAdmin.objects.filter(role_code=obj.role_code,og_code=str(request.user.og_code), isActive=True).first()
         if check_mapping is not None:
             return _error_response(request, 'This designation is mapped to a user.')
 

@@ -8,9 +8,9 @@ class CourseSerializer(serializers.ModelSerializer):
 
 
 
-class CourseMaterialSerializer(serializers.ModelSerializer):
+class StudyMaterialSerializer(serializers.ModelSerializer):
     class Meta:
-        model = CourseMaterial
+        model = StudyMaterial
         fields ="__all__"
 
 class LessonPlanUnitSerializer(serializers.ModelSerializer):

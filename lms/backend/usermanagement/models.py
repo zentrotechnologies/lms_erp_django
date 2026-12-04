@@ -24,7 +24,7 @@ class Roles(models.Model):
 
 
 class Designation(models.Model):
-    role_code = models.CharField(max_length=50, unique=True, db_index=True)
+    role_code = models.CharField(max_length=50,db_index=True)
     role_name = models.CharField(max_length=100)
     description = models.TextField(null=True, blank=True)
     is_active = models.BooleanField(default=True)

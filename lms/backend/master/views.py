@@ -106,9 +106,10 @@ class AddCategory(GenericAPIView):
         data={}
         data['category_name'] = request_data.get('category_name')
         data['tags'] = request_data.get('tags')
+        data['og_code']=str(request.user.og_code)
         
         if data['category_name'] is not None and data['category_name'] !="":
-            obj = Category.objects.filter(isActive=True)
+            obj = Category.objects.filter(isActive=True,og_code=str(request.user.og_code))
             ser = CategorySerializer(obj,many=True)
             for c in ser.data:
                 if (c['category_name']).lower() == (data['category_name']).lower():
@@ -151,7 +152,6 @@ class AddCategory(GenericAPIView):
             else:
                 return Response(response_,status=200)
         
-        
 class CategoryList(GenericAPIView):
     authentication_classes=[UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
@@ -161,16 +161,9 @@ class CategoryList(GenericAPIView):
         if 'encrypted' in request.headers.keys():
             encryped_header = request.headers.get('encrypted')
             
-        obj = Category.objects.filter(isActive=True)
+        obj = Category.objects.filter(isActive=True,og_code=str(request.user.og_code))
         ser = CategorySerializer(obj,many=True)
-        for i in ser.data:
-                
-            if i['tags'] != "" and i['tags'] is not None:
-                try:
 
-                    i['tags'] = json.loads(i['tags'])
-                except ValueError:
-                    i['tags']=''
 
 
         response_={
@@ -197,7 +190,7 @@ class CategoryList(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id != "":
-            catobj=Category.objects.filter(id=id,isActive=True).first()
+            catobj=Category.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if catobj is not None:
                 serializer = CategorySerializer(catobj)
                 response_={
@@ -246,7 +239,7 @@ class SubcatCategoryList(GenericAPIView):
         if 'encrypted' in request.headers.keys():
             encryped_header = request.headers.get('encrypted')
             
-        subobjs = Sub_Category.objects.filter(isActive=True).order_by('category_name').values_list('category_name', flat=True).distinct()
+        subobjs = Sub_Category.objects.filter(isActive=True,og_code=str(request.user.og_code)).order_by('category_name').values_list('category_name', flat=True).distinct()
         obj = Category.objects.filter(id__in=subobjs,isActive=True)
         ser = CategorySerializer(obj,many=True)
         for i in ser.data:
@@ -290,7 +283,7 @@ class UpdateCategory(GenericAPIView):
             data['category_name'] = request_data.get('category_name')
             data['tags'] = request_data.get('tags')
         
-            obj = Category.objects.filter(isActive=True).exclude(id=data['id'])
+            obj = Category.objects.filter(isActive=True,og_code=str(request.user.og_code)).exclude(id=data['id'])
             ser = CategorySerializer(obj,many=True)
             for p in ser.data:
                 if str(p['category_name']).lower() == str(data['category_name']).lower():
@@ -305,7 +298,7 @@ class UpdateCategory(GenericAPIView):
                         return Response(encdata,status=200)
                     else:
                         return Response(response_,status=200)
-            peobj=Category.objects.filter(id=data['id'],isActive=True).first()
+            peobj=Category.objects.filter(id=data['id'],isActive=True,og_code=str(request.user.og_code)).first()
             if peobj is not None:
                 serializer = CategorySerializer(peobj,data=data)
                 if serializer.is_valid():
@@ -374,7 +367,7 @@ class DeleteCategory(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id !="":
-            cat_obj=Category.objects.filter(id=id,isActive=True).first()
+            cat_obj=Category.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if cat_obj is not None:
                 cat_obj.isActive = False
                 cat_obj.save()
@@ -430,7 +423,7 @@ class ChangeCategoryStatus(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id !="":
-            cat_obj=Category.objects.filter(id=id,isActive=True).first()
+            cat_obj=Category.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if cat_obj is not None:
                 if cat_obj.status:
                     cat_obj.status = False
@@ -504,8 +497,8 @@ class CategoryDetails(GenericAPIView):
 
         category_obj = Category.objects.filter(
             id=category_id,
-            isActive=True
-).first()
+            isActive=True,og_code=str(request.user.og_code)
+            ).first()
 
         if category_obj is None:
             return phase_one_response(
@@ -545,9 +538,9 @@ class AddSub_Category(GenericAPIView):
         data['category_id'] = request_data.get('category_id')
         data['sub_name'] = request_data.get('sub_name')
         data['tags'] = request_data.get('tags')
-        
+        data['og_code']=str(request.user.og_code)
         if data['sub_name'] is not None and data['sub_name'] !="":
-            obj = Sub_Category.objects.filter(isActive=True)
+            obj = Sub_Category.objects.filter(isActive=True,og_code=str(request.user.og_code))
             ser = Sub_CategorySerializer(obj,many=True)
             for c in ser.data:
                 if (c['sub_name']).lower() == (data['sub_name']).lower():
@@ -600,10 +593,10 @@ class Sub_CategoryList(GenericAPIView):
         if 'encrypted' in request.headers.keys():
             encryped_header = request.headers.get('encrypted')
             
-        obj = Sub_Category.objects.filter(isActive=True)
+        obj = Sub_Category.objects.filter(isActive=True,og_code=str(request.user.og_code))
         ser = Sub_CategorySerializer(obj,many=True)
         for s in ser.data:
-            objdep = Category.objects.filter(id=s['category_id']).first()
+            objdep = Category.objects.filter(id=s['category_id'],og_code=str(request.user.og_code)).first()
             if objdep is not None and objdep !="":
                 s['category_name'] = objdep.category_name
             else:
@@ -642,7 +635,7 @@ class Sub_CategoryList(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id != "":
-            catobj=Sub_Category.objects.filter(id=id,isActive=True).first()
+            catobj=Sub_Category.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if catobj is not None:
                 serializer = Sub_CategorySerializer(catobj)
                 response_={
@@ -701,7 +694,7 @@ class UpdateSub_Category(GenericAPIView):
             data['category_id'] = request_data.get('category_id')
             data['sub_name'] = request_data.get('sub_name')
             data['tags'] = request_data.get('tags')
-            obj = Sub_Category.objects.filter(isActive=True).exclude(id=data['id'])
+            obj = Sub_Category.objects.filter(isActive=True,og_code=str(request.user.og_code)).exclude(id=data['id'])
             ser = Sub_CategorySerializer(obj,many=True)
             for p in ser.data:
                 if str(p['sub_name']).lower() == str(data['sub_name']).lower():
@@ -717,7 +710,7 @@ class UpdateSub_Category(GenericAPIView):
                     else:
                         return Response(response_,status=200)
                 
-            peobj=Sub_Category.objects.filter(id=data['id'],isActive=True).first()
+            peobj=Sub_Category.objects.filter(id=data['id'],isActive=True,og_code=str(request.user.og_code)).first()
             if peobj is not None:
                 serializer = Sub_CategorySerializer(peobj,data=data,partial=True)
                 if serializer.is_valid():
@@ -787,7 +780,7 @@ class DeleteSub_Category(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id !="":
-            cat_obj=Sub_Category.objects.filter(id=id,isActive=True).first()
+            cat_obj=Sub_Category.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if cat_obj is not None:
                 cat_obj.isActive = False
                 cat_obj.save()
@@ -842,7 +835,7 @@ class ChangeSubCategoryStatus(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id !="":
-            cat_obj=Sub_Category.objects.filter(id=id,isActive=True).first()
+            cat_obj=Sub_Category.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if cat_obj is not None:
                 if cat_obj.status:
                     cat_obj.status = False
@@ -916,8 +909,8 @@ class SubCategoryDetails(GenericAPIView):
 
         sub_category_obj = Sub_Category.objects.filter(
             id=sub_category_id,
-            isActive=True
-).first()
+            isActive=True,og_code=str(request.user.og_code)
+        ).first()
 
         if sub_category_obj is None:
             return phase_one_response(
@@ -990,7 +983,7 @@ class AddDepartment(GenericAPIView):
 
 
         if data['department_name'] is not None and data['department_name'] !="":
-            obj = Department.objects.filter(isActive=True,og_code=data['og_code'])
+            obj = Department.objects.filter(isActive=True,og_code=str(request.user.og_code))
             ser = DepartmentSerializer(obj,many=True)
             for c in ser.data:
                 if (c['department_name']).lower() == (data['department_name']).lower():
@@ -1043,7 +1036,7 @@ class DepartmentList(GenericAPIView):
         if 'encrypted' in request.headers.keys():
             encryped_header = request.headers.get('encrypted')
             
-        obj = Department.objects.filter(isActive=True)
+        obj = Department.objects.filter(isActive=True,og_code=str(request.user.og_code))
         ser = DepartmentSerializer(obj,many=True)
         ser_data=ser.data
         for i in ser.data:
@@ -1087,7 +1080,7 @@ class DepartmentList(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id != "":
-            dep_obj=Department.objects.filter(id=id,isActive=True).first()
+            dep_obj=Department.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if dep_obj is not None:
                 serializer = DepartmentSerializer(dep_obj)
                 response_={
@@ -1156,8 +1149,8 @@ class DepartmentDetails(GenericAPIView):
 
         department_obj = Department.objects.filter(
             id=department_id,
-            isActive=True
-).first()
+            isActive=True,og_code=str(request.user.og_code)
+        ).first()
 
         if department_obj is None:
             return phase_one_response(
@@ -1198,7 +1191,7 @@ class UpdateDepartment(GenericAPIView):
             data['department_name'] = request_data.get('department_name')
             data['tags'] = request_data.get('tags')
         
-            obj = Department.objects.filter(isActive=True).exclude(id=data['id'])
+            obj = Department.objects.filter(isActive=True,og_code=str(request.user.og_code)).exclude(id=data['id'])
             ser = DepartmentSerializer(obj,many=True)
             for d in ser.data:
                 if str(d['department_name']).lower() == str(data['department_name']).lower():
@@ -1213,7 +1206,7 @@ class UpdateDepartment(GenericAPIView):
                         return Response(encdata,status=200)
                     else:
                         return Response(response_,status=200)
-            d_obj=Department.objects.filter(id=data['id'],isActive=True).first()
+            d_obj=Department.objects.filter(id=data['id'],isActive=True,og_code=str(request.user.og_code)).first()
             if d_obj is not None:
                 serializer = DepartmentSerializer(d_obj,data=data)
                 if serializer.is_valid():
@@ -1282,7 +1275,7 @@ class DeleteDepartment(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id !="":
-            dep_obj=Department.objects.filter(id=id,isActive=True).first()
+            dep_obj=Department.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if dep_obj is not None:
                 dep_obj.isActive = False
                 dep_obj.save()
@@ -1338,7 +1331,7 @@ class ChangeDepartmentStatus(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id !="":
-            dep_obj=Department.objects.filter(id=id,isActive=True).first()
+            dep_obj=Department.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if dep_obj is not None:
                 if dep_obj.status:
 
@@ -1404,7 +1397,7 @@ class AddRank(GenericAPIView):
         data['tags'] = request_data.get('tags')
         
         if data['rank'] is not None and data['rank'] !="":
-            obj = Rank.objects.filter(isActive=True)
+            obj = Rank.objects.filter(isActive=True,og_code=str(request.user.og_code))
             ser = RankSerializer(obj,many=True)
             for c in ser.data:
                 if (c['rank']).lower() == (data['rank']).lower():
@@ -1457,10 +1450,10 @@ class RankList(GenericAPIView):
         if 'encrypted' in request.headers.keys():
             encryped_header = request.headers.get('encrypted')
 
-        obj = Rank.objects.filter(isActive=True)
+        obj = Rank.objects.filter(isActive=True,og_code=str(request.user.og_code))
         ser = RankSerializer(obj,many=True)
         for s in ser.data:
-            objdep = Department.objects.filter(id=s['department_name']).first()
+            objdep = Department.objects.filter(id=s['department_name'],og_code=str(request.user.og_code)).first()
             s['department_name_str'] = objdep.department_name
                 
             if s['tags'] != "" and s['tags'] is not None:
@@ -1492,7 +1485,7 @@ class RankList(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id != "":
-            r_obj=Rank.objects.filter(id=id,isActive=True).first()
+            r_obj=Rank.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if r_obj is not None:
                 serializer = RankSerializer(r_obj)
                 response_={
@@ -1552,7 +1545,7 @@ class UpdateRank(GenericAPIView):
             data['rank'] = request_data.get('rank')
             data['tags'] = request_data.get('tags')
         
-            obj = Rank.objects.filter(isActive=True).exclude(id=data['id'])
+            obj = Rank.objects.filter(isActive=True,og_code=str(request.user.og_code)).exclude(id=data['id'])
             ser = RankSerializer(obj,many=True)
             for d in ser.data:
                 if str(d['rank']).lower() == str(data['rank']).lower():
@@ -1761,7 +1754,7 @@ class GetDepartmentRanks(GenericAPIView):
 
 
         for s in ser.data:
-            objdep = Department.objects.filter(id=s['department_name']).first()
+            objdep = Department.objects.filter(id=s['department_name'],og_code=str(request.user.og_code)).first()
             s['department_name_str'] = objdep.department_name
                 
             if s['tags'] != "" and s['tags'] is not None:
@@ -6590,19 +6583,14 @@ class DeleteAcademicYear(GenericAPIView):
         if 'encrypted' in request.headers.keys():
             encryped_header = request.headers.get('encrypted')
 
-        request_data, error_response = handle_request_body(
-            request
-)
+        request_data, error_response = handle_request_body(request)
 
         if error_response:
             return error_response
 
         academic_year_id = request_data.get('id')
 
-        if (
-            academic_year_id is None
-            or academic_year_id == ""
-):
+        if (academic_year_id is None or academic_year_id == ""):
             response_ = {
                 "n": 0,
                 "msg": "Academic year id is required.",
@@ -6610,32 +6598,13 @@ class DeleteAcademicYear(GenericAPIView):
             }
 
             if encryped_header == "1":
-                data_to_serialize = (
-                    convert_decimals_to_float(
-                        response_
-            )
-        )
+                data_to_serialize = (convert_decimals_to_float(response_))
+                encdata = encrypt_data(json.dumps(data_to_serialize))
+                return Response(encdata,status=200)
 
-                encdata = encrypt_data(
-                    json.dumps(
-                        data_to_serialize
-            )
-        )
+            return Response(response_,status=200)
 
-                return Response(
-                    encdata,
-                    status=200
-        )
-
-            return Response(
-                response_,
-                status=200
-    )
-
-        academic_year_obj = AcademicYear.objects.filter(
-            id=academic_year_id,
-            isActive=True,og_code=str(request.user.og_code)
-).first()
+        academic_year_obj = AcademicYear.objects.filter(id=academic_year_id,isActive=True,og_code=str(request.user.og_code)).first()
 
         if academic_year_obj is None:
             response_ = {
@@ -6645,27 +6614,11 @@ class DeleteAcademicYear(GenericAPIView):
             }
 
             if encryped_header == "1":
-                data_to_serialize = (
-                    convert_decimals_to_float(
-                        response_
-            )
-        )
+                data_to_serialize = (convert_decimals_to_float(response_))
+                encdata = encrypt_data(json.dumps(data_to_serialize))
+                return Response(encdata,status=200)
 
-                encdata = encrypt_data(
-                    json.dumps(
-                        data_to_serialize
-            )
-        )
-
-                return Response(
-                    encdata,
-                    status=200
-        )
-
-            return Response(
-                response_,
-                status=200
-    )
+            return Response(response_,status=200)
 
         if academic_year_obj.is_current:
             response_ = {
@@ -6673,76 +6626,26 @@ class DeleteAcademicYear(GenericAPIView):
                 "msg": (
                     "Current academic year "
                     "cannot be deleted."
-        ),
+                ),
                 "data": {}
             }
 
             if encryped_header == "1":
-                data_to_serialize = (
-                    convert_decimals_to_float(
-                        response_
-            )
-        )
+                data_to_serialize = (convert_decimals_to_float(response_))
+                encdata = encrypt_data(json.dumps(data_to_serialize))
+                return Response(encdata,status=200)
 
-                encdata = encrypt_data(
-                    json.dumps(
-                        data_to_serialize
-            )
-        )
+            return Response(response_,status=200)
 
-                return Response(
-                    encdata,
-                    status=200
-        )
 
-            return Response(
-                response_,
-                status=200
-    )
 
-        class_group_exists = ClassGroup.objects.filter(
-            academic_year_id=academic_year_obj.id,
-            isActive=True,og_code=str(request.user.og_code)
-).exists()
 
-        if class_group_exists:
-            response_ = {
-                "n": 0,
-                "msg": (
-                    "Academic year cannot be "
-                    "deleted because class groups "
-                    "exist."
-        ),
-                "data": {}
-            }
 
-            if encryped_header == "1":
-                data_to_serialize = (
-                    convert_decimals_to_float(
-                        response_
-            )
-        )
 
-                encdata = encrypt_data(
-                    json.dumps(
-                        data_to_serialize
-            )
-        )
 
-                return Response(
-                    encdata,
-                    status=200
-        )
-
-            return Response(
-                response_,
-                status=200
-    )
 
         academic_year_obj.isActive = False
-        academic_year_obj.updatedBy = str(
-            request.user.id
-)
+        academic_year_obj.updatedBy = str(request.user.id)
         academic_year_obj.updatedAt = timezone.now()
         academic_year_obj.save()
 
@@ -6751,32 +6654,16 @@ class DeleteAcademicYear(GenericAPIView):
             "msg": (
                 "Academic year deleted "
                 "successfully."
-    ),
+            ),
             "data": {}
         }
 
         if encryped_header == "1":
-            data_to_serialize = (
-                convert_decimals_to_float(
-                    response_
-        )
-    )
+            data_to_serialize = (convert_decimals_to_float(response_))
+            encdata = encrypt_data(json.dumps(data_to_serialize))
+            return Response(encdata,status=200)
 
-            encdata = encrypt_data(
-                json.dumps(
-                    data_to_serialize
-        )
-    )
-
-            return Response(
-                encdata,
-                status=200
-    )
-
-        return Response(
-            response_,
-            status=200
-)
+        return Response(response_,status=200)
 
 
 # ============================================================

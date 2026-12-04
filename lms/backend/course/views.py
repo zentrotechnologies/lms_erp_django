@@ -590,7 +590,7 @@ class DeleteCourse(GenericAPIView):
         data = {
             "isActive":False
         }
-        courseid = request_data.get('courseid')
+        courseid = request_data.get('courseid') or request_data.get('id')
 
         courseobj = Course.objects.filter(isActive=True,id=courseid,og_code=str(request.user.og_code)).first()
         if courseobj is not None:
@@ -1179,7 +1179,7 @@ class ActivateSubject(GenericAPIView):
         })
 
 
-class AddCourseMaterial(GenericAPIView):
+class AddStudyMaterial(GenericAPIView):
     authentication_classes=[UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
     def post(self,request):
@@ -1187,66 +1187,56 @@ class AddCourseMaterial(GenericAPIView):
         if 'encrypted' in request.headers.keys():
             encryped_header = request.headers.get('encrypted')
 
-        # request_data, error_response = handle_request_body(request)
-        # if error_response:
-        #     return error_response
-        courseid = request.POST.get('courseid')
-        moduleid = request.POST.get('moduleid')
-        language =  request.POST.get('languageid')
+
+        academic_year_id = request.POST.get('academic_year_id')
+        course_id = request.POST.get('course_id')
+        class_id = request.POST.get('class_id')
+        semester_id = request.POST.get('semester_id')
+        subject_id = request.POST.get('subject_id')
+        lesson_plan_id = request.POST.get('lesson_plan_id')
+        lesson_plan_unit_id = request.POST.get('lesson_plan_unit_id')
+        material_type = request.POST.get('material_type')
+        
+        
         filetype = request.POST.get('filetype')
         filematerialname =request.POST.get('filematerialname')
         fileInput = request.FILES.get('fileInput')
         linkInput = request.POST.get('linkInput')
         userid = str(request.user.id)
-        if courseid is not None and courseid != '':
-            courseobj = Course.objects.filter(id=courseid,isActive=True,og_code=str(request.user.og_code)).first()
-            if courseobj is not None:
-                coursename = courseobj.course_name
-                mobj = CourseMaterial.objects.filter(material_label=filematerialname,course_id=courseid,language=language,og_code=str(request.user.og_code)).first()
-                if mobj is None:
-                    course_folder_name = sanitize_filename(coursename)
-                    folder_path = os.path.join(settings.MEDIA_ROOT,'media','Study Material',course_folder_name)
-                    if moduleid not in [None, '', 'null']:
-                        try:
-                            module_id = moduleid
-                        except ValueError:
-                            module_id = None
-                    else:
+        if course_id is not None and course_id != '':
+            mobj = StudyMaterial.objects.filter(material_label=filematerialname,course_id=course_id,academic_year_id=academic_year_id,class_id=class_id,semester_id=semester_id,subject_id=subject_id,lesson_plan_unit_id=lesson_plan_unit_id,material_type=material_type,og_code=str(request.user.og_code)).first()
+            if mobj is None:
+                course_folder_name = sanitize_filename(coursename)
+                folder_path = os.path.join(settings.MEDIA_ROOT,'media','Study Material',course_folder_name)
+                if moduleid not in [None, '', 'null']:
+                    try:
+                        module_id = moduleid
+                    except ValueError:
                         module_id = None
-
-                    if filetype != 'link':
-                        file_url=save_file(folder_path,fileInput,request)
-                    else:
-                        file_url = ''
-                    CourseMaterial.objects.create(course_id=courseid,module_id=module_id,material_type=filetype,material_link=linkInput,material_file=file_url,language=language,material_label=filematerialname,createdBy = userid,og_code=str(request.user.og_code))
-
-                    response_={
-                            "n": 1,
-                            "msg": 'Course material added  successfully',
-                            "data":''
-                        }
-                    if encryped_header == "1" :
-                        data_to_serialize = convert_decimals_to_float(response_)
-                        encdata = encrypt_data(json.dumps(data_to_serialize))
-                        return Response(encdata,status=200)
-                    else:
-                        return Response(response_,status=200)
                 else:
-                    response_={
-                            "n": 0,
-                            "msg": 'Course Material already exist!',
-                            "data":[]
-                        }
-                    if encryped_header == "1" :
-                        data_to_serialize = convert_decimals_to_float(response_)
-                        encdata = encrypt_data(json.dumps(data_to_serialize))
-                        return Response(encdata,status=200)
-                    else:
-                        return Response(response_,status=200)
+                    module_id = None
+
+                if filetype != 'link':
+                    file_url=save_file(folder_path,fileInput,request)
+                else:
+                    file_url = ''
+                StudyMaterial.objects.create(course_id=course_id,module_id=module_id,material_type=filetype,material_link=linkInput,material_file=file_url,language=language,material_label=filematerialname,createdBy = userid,og_code=str(request.user.og_code))
+
+                response_={
+                        "n": 1,
+                        "msg": 'Course material added  successfully',
+                        "data":''
+                    }
+                if encryped_header == "1" :
+                    data_to_serialize = convert_decimals_to_float(response_)
+                    encdata = encrypt_data(json.dumps(data_to_serialize))
+                    return Response(encdata,status=200)
+                else:
+                    return Response(response_,status=200)
             else:
                 response_={
                         "n": 0,
-                        "msg": 'Course not found',
+                        "msg": 'Study Material already exist!',
                         "data":[]
                     }
                 if encryped_header == "1" :
@@ -1255,6 +1245,7 @@ class AddCourseMaterial(GenericAPIView):
                     return Response(encdata,status=200)
                 else:
                     return Response(response_,status=200)
+
         else:
             response_={
                         "n": 0,

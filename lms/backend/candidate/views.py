@@ -26,6 +26,10 @@ from course.models import *
 from adminauth.common import convertcreationdate
 from adminauth.models import *
 from adminauth.serializers import *
+from attendance.models import *
+from attendance.serializers import *
+from schedule.models import *
+from schedule.serializers import *
 from course.serializers import *
 from adminauth.views import save_file,sanitize_filename
 from rules.models import *
@@ -2614,7 +2618,6 @@ class AddAdmission(GenericAPIView):
         data['local_address'] = _value('local_address')
         data['local_city'] = _value('local_city')
         data['local_state'] = _value('local_state')
-        data['local_pincode'] = _value('local_pincode')
        
         if _value('academic_year_id') is None or _value('academic_year_id') =='':
             active_academic_year=AcademicYear.objects.filter(isActive=True,og_code=str(request.user.og_code)).first()
@@ -2665,6 +2668,36 @@ class AddAdmission(GenericAPIView):
         data['course_id'] = _value('course_id')
         data['semester_id'] = _value('semester_id')
         data['class_group_id'] = _value('class_group_id')
+        if data['class_group_id'] is None or data['class_group_id'] =='':
+            response_ = {
+                "n": 0,
+                'msg': 'Please provide class id',
+                'data': {}
+                }
+            return self._respond(encryped_header, response_)
+        if data['semester_id'] is None or data['semester_id'] =='':
+            class_obj=ClassGroup.objects.filter(id=data['class_group_id'],isActive=True,og_code=str(request.user.og_code)).first()
+            if class_obj is not None:
+                if class_obj.semester_ids is None or class_obj.semester_ids =='' or len(class_obj.semester_ids) == 0:
+                    response_ = {
+                    "n": 0,
+                    'msg': 'Selected Class dosent have any semister',
+                    'data': {}
+                    }
+                    return self._respond(encryped_header, response_)
+                else:
+                    data['semester_id']=class_obj.semester_ids[0]
+                
+
+            else:
+                response_ = {
+                "n": 0,
+                'msg': 'Selected Class not found',
+                'data': {}
+                }
+                return self._respond(encryped_header, response_)
+        
+
         data['division'] = _value('division')
         data['admission_date'] = _value('admission_date')
         data['admission_status'] = request_data.get(
@@ -3179,7 +3212,7 @@ class AdmissionDetails(GenericAPIView):
         item = AdmissionApplicationSerializer(application).data
 
         if candidate_obj is not None:
-            item['student'] = CandidateSerializer(
+            item['student'] = CustomCandidateSerializer(
                 candidate_obj
             ).data
         else:
@@ -3745,19 +3778,37 @@ class GetCourseStudentList(GenericAPIView):
                 'data': {}
             }
             return self._respond(encryped_header, response_)
-
+        print("academic_year_id,course_id,str(request.user.og_code)",academic_year_id,course_id,str(request.user.og_code))
         student_ids=list(AdmissionApplication.objects.filter(academic_year_id=academic_year_id,course_id=course_id,og_code=str(request.user.og_code)).values_list('candidate_id',flat=True))
         print("ids",student_ids)
         student_objs=Candidate.objects.filter(id__in=student_ids,isActive=True,og_code=str(request.user.og_code),)
         print("student_objs",student_objs)
         serializer=CandidateSerializer(student_objs,many=True)
         students_list=serializer.data
-        for student in students_list:
-            subject_ids=list(StudentSubjectAllocation.objects.filter(academic_year_id=student['academic_year_id'],og_code=str(request.user.og_code),student_id=student['id'],course_id=student['course_id'],semester_id=student['semester_id'],class_id=student['class_group_id'],).values_list('subject_id',flat=True))
 
-            subject_objs=Subject.objects.filter(id__in=subject_ids,isActive=True,og_code=str(request.user.og_code))
+
+        class_base_query=ClassGroup.objects.filter(isActive=True,og_code=str(request.user.og_code))
+        subject_base_query=Subject.objects.filter(isActive=True,og_code=str(request.user.og_code))
+        subject_allocation_base_query=StudentSubjectAllocation.objects.filter(isActive=True,og_code=str(request.user.og_code))
+
+        
+
+        for student in students_list:
+            subject_ids=list(subject_allocation_base_query.filter(academic_year_id=student['academic_year_id'],og_code=str(request.user.og_code),student_id=student['id'],course_id=student['course_id'],semester_id=student['semester_id'],class_id=student['class_group_id'],).values_list('subject_id',flat=True))
+            subject_objs=subject_base_query.filter(id__in=subject_ids,isActive=True,og_code=str(request.user.og_code))
             subject_serializer=SubjectSerializer(subject_objs,many=True)
             student['subjects']=subject_serializer.data
+
+            class_name=class_base_query.filter(id=student['class_group_id']).first()
+            if class_name is not None:
+                student['class_name']=class_name.class_name
+            else:
+                student['class_name']='NA'
+
+
+
+
+
         response_ = {
             "n": 1,
             'msg': 'Student list found.',

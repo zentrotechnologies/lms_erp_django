@@ -4638,9 +4638,8 @@ class ExecutedLectureEntryList(GenericAPIView):
                 )
 
             if "lecture_type" in filters:
-                matching_slots = matching_slots.filter(
-                    lecture_type__iexact=filters["lecture_type"]
-                )
+                matching_slots = matching_slots.filter(lecture_type__iexact=filters["lecture_type"])
+
 
             lectures = lectures.filter(
                 timetable_slot_id__in=matching_slots.values_list(

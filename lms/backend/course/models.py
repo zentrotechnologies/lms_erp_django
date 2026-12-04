@@ -87,7 +87,9 @@ class StudentSubjectAllocation(TrackingModel):
     student_id = models.CharField(max_length=255, null=True, blank=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
 
-class CourseMaterial(TrackingModel):
+
+
+class StudyMaterial(TrackingModel):
     VISIBILITY_CHOICES = (
         ("ALL", "All"),
         ("FACULTY", "Faculty"),
@@ -95,18 +97,106 @@ class CourseMaterial(TrackingModel):
         ("CLASS", "Specific Class"),
     )
 
-    course_id = models.BigIntegerField(null=True, blank=True, db_index=True)
-    subject_id = models.BigIntegerField(null=True, blank=True, db_index=True)
-    language = models.BigIntegerField(null=True, blank=True)
-    material_type = models.CharField(max_length=50, null=True, blank=True, db_index=True)
-    material_label = models.CharField(max_length=255, null=True, blank=True)
-    material_link = models.TextField(default="", blank=True)
-    material_file = models.TextField(null=True, blank=True)
-    semester_id = models.BigIntegerField(null=True, blank=True, db_index=True)
-    uploaded_by = models.CharField(max_length=255, null=True, blank=True, db_index=True)
-    visibility = models.CharField(max_length=20, choices=VISIBILITY_CHOICES, default="CLASS")
+    # Organization / college scope
+    og_code = models.CharField(max_length=150, db_index=True)
+
+    # Academic context
+    academic_year_id = models.BigIntegerField(db_index=True)
+    course_id = models.BigIntegerField(db_index=True)
+    class_id = models.BigIntegerField(db_index=True)
+    semester_id = models.BigIntegerField(db_index=True)
+    subject_id = models.BigIntegerField(db_index=True)
+
+    # Actual executed lecture entry, rather than only a timetable slot
+    lecture_entry_id = models.BigIntegerField(db_index=True,null=True, blank=True)
+
+    lesson_plan_id = models.BigIntegerField(db_index=True)
+    lesson_plan_unit_id = models.BigIntegerField(db_index=True)
+
+    title = models.CharField(max_length=255)
+    description = models.TextField(default="", blank=True)
+
+    # Keep the same ID type used by your faculty/user model.
+    # CharField supports UUIDs if your existing users use them.
+    faculty_id = models.CharField(max_length=255, db_index=True)
+
+    visibility = models.CharField(
+        max_length=20,
+        choices=VISIBILITY_CHOICES,
+        default="CLASS",
+    )
+
     is_published = models.BooleanField(default=False)
-    og_code = models.CharField(max_length=150, null=True, blank=True)
+    published_at = models.DateTimeField(null=True, blank=True)
+
+
+
+class StudyMaterialItem(TrackingModel):
+    MATERIAL_TYPE_CHOICES = (
+        ("FILE", "Uploaded File"),
+        ("TEXT", "Text Notes"),
+        ("LINK", "External Link"),
+    )
+
+    FILE_CATEGORY_CHOICES = (
+        ("PDF", "PDF"),
+        ("WORD", "Word Document"),
+        ("EXCEL", "Excel Spreadsheet"),
+        ("PRESENTATION", "Presentation"),
+        ("VIDEO", "Video"),
+        ("IMAGE", "Image"),
+        ("AUDIO", "Audio"),
+        ("OTHER", "Other"),
+    )
+
+    study_material_id = models.BigIntegerField(db_index=True)
+
+    material_label = models.CharField(max_length=255)
+
+    material_type = models.CharField(
+        max_length=10,
+        choices=MATERIAL_TYPE_CHOICES,
+        db_index=True,
+    )
+
+    # Populated for FILE materials
+    file_category = models.CharField(
+        max_length=20,
+        choices=FILE_CATEGORY_CHOICES,
+        default="",
+        blank=True,
+    )
+
+    # Storage key/path if uploads are handled by your existing upload API
+    material_file = models.FileField(
+        upload_to="study_materials/%Y/%m/",
+        max_length=500,
+        blank=True,
+    )
+
+    original_file_name = models.CharField(
+        max_length=255,
+        default="",
+        blank=True,
+    )
+    mime_type = models.CharField(max_length=150, default="", blank=True)
+    file_size_bytes = models.PositiveBigIntegerField(null=True, blank=True)
+
+    # Populated for TEXT materials
+    material_text = models.TextField(default="", blank=True)
+
+    # Populated for LINK materials
+    material_link = models.URLField(max_length=2048, default="", blank=True)
+
+    language_id = models.BigIntegerField(null=True, blank=True)
+
+    uploaded_by = models.CharField(max_length=255, db_index=True)
+    display_order = models.PositiveIntegerField(default=0)
+
+
+
+
+
 class FacultyCourseAllocation(TrackingModel):
     academic_year_id = models.BigIntegerField(db_index=True)
     faculty_id = models.CharField(max_length=255, db_index=True)

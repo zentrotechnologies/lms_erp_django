@@ -20,8 +20,9 @@ from course.models import *
 from django.db.models import Q
 from candidate.models import *
 from candidate.serializers import *
-
+from django.db import transaction
 from course.serializers import *
+import json
 def sanitize_filename(filename):
     return re.sub(r'[<>:"/\\|?*]', '_', filename)
 
@@ -1081,6 +1082,8 @@ class AddFaculty(GenericAPIView):
         data['source'] = 'admin'    
         data['mobilenumber'] = request_data.get('mobilenumber')    
         data['designation'] = request_data.get('designation')    
+
+            
         data['dob'] = request_data.get("dob")
         data['marital_status'] = request_data.get("marital_status")
         data['gender'] = request_data.get("gender")
@@ -1116,6 +1119,13 @@ class AddFaculty(GenericAPIView):
         print("request.user.id",request.user.id)
 
         data = apply_college_faculty_fields(data, request_data, getattr(self, "default_faculty_sub_role", None))
+        if data['designation'] is not None and data['designation'] !='':
+            designation_obj=Designation.objects.filter(id=data['designation'],og_code=str(request.user.og_code),isActive=True).first()
+            if designation_obj is not None:
+                if str(designation_obj.role_code).upper()=='HOD':
+                    data["faculty_sub_role"]='HOD'
+
+                    
         data['user_type'] = 5
         data['role'] = 5
         data['og_code'] = str(request.user.og_code)
@@ -1196,6 +1206,11 @@ class FacultyList(GenericAPIView):
             else:
                 i['department_name'] = ""
 
+            designation_object = Designation.objects.filter(id=i['designation']).first()
+            if designation_object is not None:
+                i['designation_name'] = designation_object.role_name
+            else:
+                i['designation_name'] = ""
 
             if i['specialization'] != "" and i['specialization'] is not None:
                 i['specialization'] = json.loads(i['specialization'])
@@ -1302,6 +1317,7 @@ class UpdateFaculty(GenericAPIView):
             data['state'] = request_data.get('state')
             data['city'] = request_data.get('city')
             data['pincode'] = request_data.get('pincode')
+            data['employee_code'] = request_data.get('employee_code')
 
             data['work_group'] = request_data.get("work_group")
             data['department_id'] = request_data.get("department_id")
@@ -1503,44 +1519,132 @@ class MenuDetailList(GenericAPIView):
         }
         return Response(response_,status=200)
 class AddPermission(GenericAPIView):
-    def post(self,request):
-        data={}
-        data['role_id'] = request.data.get('role_id')
-        data['menu_id'] = list(map(int, request.data.getlist('menu_id')))
-        if data['role_id'] is not None and data['role_id'] != '':
-            roleobj = Permissions.objects.filter(role_id= data['role_id'],isActive=True).first()
-            if roleobj is None:
-                for i in data['menu_id']:
-                    Permissions.objects.create(
-                        role_id =  data['role_id'],
-                        menu_id = i
-                    )
-                response_={
-                    "n": 1,
-                    'msg':'Permissions Added Successfully.',
-                    'data':{}
-                }
-                return Response(response_,status=200)
-            else:
-                Permissions.objects.filter(role_id= data['role_id']).delete()
-                for i in data['menu_id']:
-                    Permissions.objects.create(
-                        role_id =  data['role_id'],
-                        menu_id = i
-                    )
-                response_={
-                    "n": 1,
-                    'msg':'Permissions Added Successfully.',
-                    'data':{}
-                }
-                return Response(response_,status=200)
-        else:
-            response_={
-                "n": 0,
-                'msg':'Please select role.',
-                'data':{}
+    authentication_classes = [UserAdminJWTAuthentication]
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def post(self, request):
+        encrypted_header = request.headers.get("encrypted", "")
+
+        def api_response(n, msg, data=None):
+            response_data = {
+                "n": n,
+                "msg": msg,
+                "data": {} if data is None else data,
             }
-            return Response(response_,status=200)
+
+            if encrypted_header == "1":
+                response_data = encrypt_data(
+                    json.dumps(convert_decimals_to_float(response_data))
+                )
+
+            return Response(response_data, status=200)
+
+        # Keep your existing helper for encrypted requests.
+        # For normal requests, let DRF parse JSON/form data directly.
+        if encrypted_header == "1":
+            request_data, error_response = handle_request_body(request)
+
+            if error_response is not None:
+                return error_response
+        else:
+            try:
+                request_data = request.data
+            except ParseError:
+                return api_response(0, "Invalid JSON request body.")
+
+        # Handle the exact malformed QueryDict shown in your log:
+        # QueryDict: {'{"role_id": "1", "menu_id": [1,2,3]}': ['']}
+        if hasattr(request_data, "getlist") and len(request_data) == 1:
+            only_key = next(iter(request_data))
+
+            if only_key.strip().startswith("{"):
+                try:
+                    request_data = json.loads(only_key)
+                except (json.JSONDecodeError, TypeError):
+                    return api_response(0, "Invalid JSON request body.")
+
+        if not isinstance(request_data, dict):
+            return api_response(0, "Request body must be a JSON object or form data.")
+
+        role_id = request_data.get("role_id")
+
+        if role_id is None or str(role_id).strip() == "":
+            return api_response(0, "Please select role.")
+
+        def positive_integer(value):
+            if isinstance(value, bool):
+                raise ValueError
+
+            if not isinstance(value, (int, str)):
+                raise ValueError
+
+            result = int(value)
+
+            if result <= 0:
+                raise ValueError
+
+            return result
+
+        try:
+            role_id = positive_integer(role_id)
+        except (TypeError, ValueError):
+            return api_response(0, "role_id must be a valid positive integer.")
+
+        # Require menu_id explicitly to avoid accidentally clearing permissions.
+        # An explicit empty list will remove all permissions for the role.
+        if "menu_id" not in request_data:
+            return api_response(
+                0,
+                "Please provide menu_id. Use an empty list to remove all permissions."
+            )
+
+        if hasattr(request_data, "getlist"):
+            menu_ids = request_data.getlist("menu_id")
+
+            # Also support a JSON array string submitted through form data.
+            if (
+                len(menu_ids) == 1
+                and isinstance(menu_ids[0], str)
+                and menu_ids[0].strip().startswith("[")
+            ):
+                try:
+                    menu_ids = json.loads(menu_ids[0])
+                except json.JSONDecodeError:
+                    return api_response(0, "menu_id must be a valid JSON list.")
+        else:
+            menu_ids = request_data.get("menu_id")
+
+        if not isinstance(menu_ids, list):
+            return api_response(0, "menu_id must be a list of integers.")
+
+        try:
+            menu_ids = list(
+                dict.fromkeys(positive_integer(value) for value in menu_ids)
+            )
+        except (TypeError, ValueError):
+            return api_response(
+                0,
+                "menu_id must contain valid positive integers."
+            )
+
+        # Same role-based replacement behavior as your existing API.
+        with transaction.atomic():
+            Permissions.objects.filter(role_id=role_id).delete()
+
+            for menu_id in menu_ids:
+                Permissions.objects.create(
+                    role_id=role_id,
+                    menu_id=menu_id,
+                )
+
+        return api_response(
+            1,
+            "Permissions Added Successfully.",
+            {
+                "role_id": role_id,
+                "menu_id": menu_ids,
+            }
+        )
 class GetPermission(GenericAPIView):
     def post(self,request):
         data = {}
