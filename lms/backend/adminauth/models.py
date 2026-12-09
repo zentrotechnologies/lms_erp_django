@@ -141,14 +141,14 @@ class UserAdminOtp(TrackingModel):
     source = models.CharField(max_length=50, null=True, blank=True)
 
 
-class MainRoles(models.Model):
+class MainRoles(TrackingModel):
     name = models.CharField(max_length=100, unique=True)
     documents_required = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
     
 
 
-class Country(models.Model):
+class Country(TrackingModel):
     name = models.CharField(max_length=255)
     iso3 = models.CharField(max_length=10, null=True, blank=True)
     numeric_code = models.CharField(max_length=10, null=True, blank=True)
@@ -180,7 +180,7 @@ class Country(models.Model):
         return self.name
 
 
-class State(models.Model):
+class State(TrackingModel):
     name = models.CharField(max_length=255)
     country_id = models.BigIntegerField(db_index=True)
     country_code = models.CharField(max_length=20)
@@ -196,7 +196,7 @@ class State(models.Model):
     def __str__(self):
         return self.name
 
-class Cities(models.Model):
+class Cities(TrackingModel):
     name = models.CharField(max_length=255)
     state_id = models.BigIntegerField(db_index=True)
     country_id = models.BigIntegerField(db_index=True)

@@ -186,9 +186,7 @@ class CollegeCourseFilterList(GenericAPIView):
 
 
         courselistobj = Course.objects.filter(**filter_kwargs).order_by('-createdAt')
-
         if courselistobj.exists():
-
             page4 = self.paginate_queryset(courselistobj)
             serializer =  CourseSerializer(page4,many=True)
 
@@ -257,12 +255,11 @@ class CollegeCourseList(GenericAPIView):
         else:
             courselistobj = Course.objects.filter(isActive=True,og_code=str(request.user.og_code)).order_by('-createdAt')
 
-
         if courselistobj.exists():
-            serializer =  CourseSerializer(courselistobj,many=True)
-            response_={
+            serializer = CustomCourseSerializer(courselistobj,many=True)
+            response_ = {
                         "n": 1,
-                        "msg": 'Course list found  successfully',
+                        "msg": 'Course list found successfully',
                         "data":serializer.data
                     }
             if encryped_header == "1" :
@@ -536,11 +533,13 @@ class UpdateCourse(GenericAPIView):
 
 
 
-
+                serializer_data=serializer.data
+                sub_objs=CourseSubjects.objects.filter(course_id=courseid,isActive=True,og_code=str(request.user.og_code))
+                serializer_data['subjects']=CourseSubjectSerializer(sub_objs,many=True).data
                 response_={
                             "n": 1,
-                            "msg": 'Course updated successfully',
-                            "data":serializer.data
+                            "msg": 'Course Updated successfully',
+                            "data":serializer_data
                         }
                 if encryped_header == "1" :
                     data_to_serialize = convert_decimals_to_float(response_)
@@ -850,6 +849,21 @@ class AddSubject(GenericAPIView):
                 "data": [],
             })
 
+
+
+
+        subject_object_name = Subject.objects.filter(
+            isActive=True,
+            subject_name=data["subject_name"]
+            ,og_code=str(request.user.og_code)
+            
+        ).first()
+        if subject_object_name is not None:
+            return _subject_response(encryped_header, {
+                "n": 0,
+                "msg": "Subject name already exists",
+                "data": [],
+            })
         serializer = SubjectSerializer(data=data)
         if serializer.is_valid():
             serializer.save()
@@ -1005,7 +1019,21 @@ class UpdateSubject(GenericAPIView):
                     "msg": "Subject Code already exists",
                     "data": [],
                 })
+        subject_object_name = Subject.objects.filter(
+            isActive=True,
+            subject_name=data["subject_name"]
+            ,og_code=str(request.user.og_code)
+            
+        ).exclude(id=subjectid).first()
+        if subject_object_name is not None:
+            return _subject_response(encryped_header, {
+                "n": 0,
+                "msg": "Subject name already exists",
+                "data": [],
+            })
 
+
+        
         serializer = SubjectSerializer(subjectobj, data=data, partial=True)
         if serializer.is_valid():
             serializer.save()
@@ -1261,7 +1289,128 @@ class AddStudyMaterial(GenericAPIView):
 
 
 
+class UploadStudyMaterial(GenericAPIView):
+    authentication_classes=[UserAdminJWTAuthentication]
+    permission_classes = (permissions.IsAuthenticated,)
+    def post(self,request):
+        encryped_header = ""
+        if 'encrypted' in request.headers.keys():
+            encryped_header = request.headers.get('encrypted')
 
+        lesson_plan_unit_id = request.POST.get('lesson_plan_unit_id')
+
+        if lesson_plan_unit_id is None or lesson_plan_unit_id =="":
+            response_={
+                    "n": 0,
+                    "msg": 'lesson plan unit id not found',
+                    "data":''
+                }
+            if encryped_header == "1" :
+                data_to_serialize = convert_decimals_to_float(response_)
+                encdata = encrypt_data(json.dumps(data_to_serialize))
+                return Response(encdata,status=200)
+            else:
+                return Response(response_,status=200)
+        lesson_plan_unit_obj=LessonPlanUnit.objects.filter(id=lesson_plan_unit_id,isActive=True,og_code=str(request.user.og_code)).first()
+        if lesson_plan_unit_obj is None:
+            response_={
+                    "n": 0,
+                    "msg": 'lesson plan unit not found',
+                    "data":''
+                }
+            if encryped_header == "1" :
+                data_to_serialize = convert_decimals_to_float(response_)
+                encdata = encrypt_data(json.dumps(data_to_serialize))
+                return Response(encdata,status=200)
+            else:
+                return Response(response_,status=200)
+
+        lesson_plan_id = lesson_plan_unit_obj.lesson_plan_id
+        lesson_plan_obj=LessonPlan.objects.filter(id=lesson_plan_id,isActive=True,og_code=str(request.user.og_code)).first()
+        if lesson_plan_obj is None:
+            response_={
+                    "n": 0,
+                    "msg": 'lesson plan not found',
+                    "data":''
+                }
+            if encryped_header == "1" :
+                data_to_serialize = convert_decimals_to_float(response_)
+                encdata = encrypt_data(json.dumps(data_to_serialize))
+                return Response(encdata,status=200)
+            else:
+                return Response(response_,status=200)
+
+        academic_year_id = lesson_plan_obj.academic_year_id
+        course_id = lesson_plan_obj.course_id
+        class_id = lesson_plan_obj.class_id
+        semester_id = lesson_plan_obj.semester_id
+        subject_id = lesson_plan_obj.subject_id
+        material_type = request.POST.get('material_type')
+        lecture_entry_id = request.POST.get('lecture_entry_id')
+        
+        
+        filetype = request.POST.get('filetype')
+        filematerialname = request.POST.get('filematerialname')
+        fileInput = request.FILES.get('fileInput')
+        linkInput = request.POST.get('linkInput')
+        userid = str(request.user.id)
+        
+        
+        if course_id is not None and course_id != '':
+            mobj = StudyMaterial.objects.filter(material_label=filematerialname,course_id=course_id,academic_year_id=academic_year_id,class_id=class_id,semester_id=semester_id,subject_id=subject_id,lesson_plan_unit_id=lesson_plan_unit_id,material_type=material_type,og_code=str(request.user.og_code),lecture_entry_id=lecture_entry_id,).first()
+            if mobj is None:
+                course_folder_name = sanitize_filename(course_id)
+                folder_path = os.path.join(settings.MEDIA_ROOT,'media','Study Material',course_folder_name)
+                if lesson_plan_unit_id not in [None, '', 'null']:
+                    try:
+                        lesson_plan_unit_id = lesson_plan_unit_id
+                    except ValueError:
+                        lesson_plan_unit_id = None
+                else:
+                    lesson_plan_unit_id = None
+
+                if filetype != 'link':
+                    file_url=save_file(folder_path,fileInput,request)
+                else:
+                    file_url = ''
+                StudyMaterial.objects.create(subject_id=subject_id,semester_id=semester_id,class_id=class_id,academic_year_id=academic_year_id,course_id=course_id,lesson_plan_unit_id=lesson_plan_unit_id,material_type=filetype,material_link=linkInput,material_file=file_url,material_label=filematerialname,createdBy = userid,og_code=str(request.user.og_code),lecture_entry_id=lecture_entry_id,faculty_id=str(request.user.id))
+
+                response_={
+                        "n": 1,
+                        "msg": 'Course material added  successfully',
+                        "data":''
+                    }
+                if encryped_header == "1" :
+                    data_to_serialize = convert_decimals_to_float(response_)
+                    encdata = encrypt_data(json.dumps(data_to_serialize))
+                    return Response(encdata,status=200)
+                else:
+                    return Response(response_,status=200)
+            else:
+                response_={
+                        "n": 0,
+                        "msg": 'Study Material already exist!',
+                        "data":[]
+                    }
+                if encryped_header == "1" :
+                    data_to_serialize = convert_decimals_to_float(response_)
+                    encdata = encrypt_data(json.dumps(data_to_serialize))
+                    return Response(encdata,status=200)
+                else:
+                    return Response(response_,status=200)
+
+        else:
+            response_={
+                        "n": 0,
+                        "msg": 'Course id not provided',
+                        "data":[]
+                    }
+            if encryped_header == "1" :
+                data_to_serialize = convert_decimals_to_float(response_)
+                encdata = encrypt_data(json.dumps(data_to_serialize))
+                return Response(encdata,status=200)
+            else:
+                return Response(response_,status=200)
 
 class GetCourseClases(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
@@ -1455,9 +1604,6 @@ class GetCourseSemesters(GenericAPIView):
         else:
             return Response(response_,status=200)
 
-
-
-
 class SubjectListByCourseAndSemester(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
@@ -1545,7 +1691,6 @@ class SubjectListByCourseAndSemester(GenericAPIView):
         else:
             return Response(response_,status=200)
 
-
 class GetFacultySubjectsByAcademicYearCourseClassSemester(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
@@ -1618,8 +1763,10 @@ class GetFacultySubjectsByAcademicYearCourseClassSemester(GenericAPIView):
 
 
         course_subject_ids=list(CourseSubjects.objects.filter(course_id=course_id,semester_no=semester_id,isActive=True,og_code=str(request.user.og_code)).values_list('subject_id',flat=True))
+        print("course_subject_ids",course_subject_ids)
 
         faculty_subject_ids=list(FacultyCourseAllocation.objects.filter(faculty_id=str(request.user.id),course_id=course_id,academic_year_id=academic_year_id,isActive=True,subject_id__in=course_subject_ids,og_code=str(request.user.og_code)).values_list('subject_id',flat=True))
+        print("faculty_subject_ids",faculty_subject_ids)
 
         subjects_objs=Subject.objects.filter(id__in=faculty_subject_ids,isActive=True)
         serializer=SubjectSerializer(subjects_objs,many=True)
@@ -1635,8 +1782,6 @@ class GetFacultySubjectsByAcademicYearCourseClassSemester(GenericAPIView):
             return Response(encdata,status=200)
         else:
             return Response(response_,status=200)
-
-
 
 class AllocateSubjectToStudent(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
@@ -1780,10 +1925,6 @@ class AllocateSubjectToStudent(GenericAPIView):
             return Response(encdata,status=200)
         else:
             return Response(response_,status=200)
-
-
-
-
 
 class BulkUploadLessonPlan(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
@@ -2062,6 +2203,132 @@ class BulkUploadLessonPlan(GenericAPIView):
         return "invalid"
 
 
+class BulkUploadLessonPlanLectures(BulkUploadLessonPlan):
+    required_headers = (
+        "Unit", "Details", "LectureNo", "Reference", "TeachingMethod",
+        "ScheduleDate", "COMapping", "Remarks",
+    )
+
+    def post(self, request):
+        encrypted = request.headers.get("encrypted")
+
+        def respond(n, msg, data=None):
+            return self._respond(encrypted, {"n": n, "msg": msg, "data": data})
+
+        scope = {}
+        for field in ("academic_year_id", "course_id", "class_id", "semester_id", "subject_id"):
+            value = request.data.get(field)
+            if not str(value).isascii() or not str(value).isdecimal() or not 0 < int(value) < 2**63:
+                return respond(0, f"{field} must be a positive ID")
+            scope[field] = int(value)
+        title = self._clean(request.data.get("title"))
+        if len(title) > 255:
+            return respond(0, "title must be at most 255 characters")
+
+        upload = request.FILES.get("excel_file")
+        if not upload or not upload.name.lower().endswith(".xlsx"):
+            return respond(0, "Upload an .xlsx file in excel_file")
+        try:
+            sheet = Dataset().load(upload.read(), format="xlsx")
+        except UnsupportedFormat:
+            return respond(0, "XLSX support requires openpyxl in the server environment")
+        except Exception:
+            return respond(0, "Unable to read the Excel workbook")
+
+        missing = [header for header in self.required_headers if header not in (sheet.headers or [])]
+        if missing:
+            return respond(0, "Missing Excel columns", missing)
+
+        romans = dict(zip(
+            "I II III IV V VI VII VIII IX X XI XII XIII XIV XV XVI XVII XVIII XIX XX".split(),
+            range(1, 21),
+        ))
+        units, chapters, seen, errors = [], set(), set(), []
+        for row_number, row in enumerate(sheet.dict, start=2):
+            if self._is_blank_row(row):
+                continue
+            unit = self._clean(row["Unit"]).upper()
+            number = self._clean(row["LectureNo"])
+            unit_number = romans.get(unit) or self._lecture_upload_number(unit)
+            lecture_number = self._lecture_upload_number(number)
+            details = self._clean(row["Details"])
+            scheduled_date = self._parse_date(row["ScheduleDate"])
+            if not unit_number or not lecture_number or not details or scheduled_date in (None, "invalid"):
+                errors.append({"row": row_number, "message": "Provide Unit (1 or I), Details, a positive whole LectureNo, and a valid ScheduleDate"})
+                continue
+            if lecture_number in seen:
+                errors.append({"row": row_number, "message": f"Duplicate LectureNo {lecture_number}"})
+                continue
+            seen.add(lecture_number)
+            optional = {
+                field: self._clean(row[header])
+                for header, field in (
+                    ("Reference", "reference"), ("TeachingMethod", "teaching_method"),
+                    ("COMapping", "co_mapping"), ("Remarks", "remarks"),
+                )
+            }
+            if len(optional["co_mapping"]) > 255:
+                errors.append({"row": row_number, "message": "COMapping must be at most 255 characters"})
+                continue
+            chapters.add(unit_number)
+            units.append(LessonPlanUnit(
+                unit_number=unit_number,
+                unit_title=f"Unit {unit_number} - Lecture {lecture_number}",
+                topics=details, sequence_number=lecture_number, planned_lectures=1,
+                planned_start_date=scheduled_date, planned_end_date=scheduled_date,
+                **optional,
+            ))
+        if errors or not units:
+            return respond(0, "Upload contains invalid rows" if errors else "No lectures found", errors)
+
+        org = str(request.user.og_code or "")
+        actor = str(request.user.id)
+        with transaction.atomic():
+            course = Course.objects.select_for_update().filter(
+                pk=scope["course_id"], og_code=org, isActive=True,
+            ).first()
+            if course is None:
+                return respond(0, "Course not found")
+            subject = Subject.objects.filter(
+                pk=scope["subject_id"], og_code=org, isActive=True,
+            ).only("subject_name").first()
+            if not (
+                AcademicYear.objects.filter(pk=scope["academic_year_id"], isActive=True).exists()
+                and ClassGroup.objects.filter(pk=scope["class_id"], og_code=org, isActive=True).exists()
+                and Semester.objects.filter(pk=scope["semester_id"], isActive=True).exists()
+                and subject is not None
+            ):
+                return respond(0, "Invalid academic year, class, semester or subject")
+            title = title or subject.subject_name
+            plan, created = LessonPlan.objects.update_or_create(
+                **scope, title=title, og_code=org,
+                defaults={
+                    "prepared_by": actor, "createdBy": actor, "isActive": True,
+                    "total_planned_lectures": len(units), "status": "PENDING",
+                },
+            )
+            LessonPlanUnit.objects.filter(
+                lesson_plan_id=plan.pk, og_code=org, isActive=True,
+            ).update(isActive=False, updatedBy=actor)
+            for unit in units:
+                unit.lesson_plan_id = plan.pk
+                unit.og_code = org
+                unit.createdBy = actor
+            LessonPlanUnit.objects.bulk_create(units)
+        return respond(1, "Lesson plan uploaded successfully", {
+            "lesson_plan_id": plan.pk, "unit_count": len(chapters),
+            "lecture_count": len(units), "created": created,
+        })
+
+    @staticmethod
+    def _lecture_upload_number(value):
+        if value.isascii() and value.isdecimal() and len(value) <= 10:
+            number = int(value)
+            if 0 < number < 2**31:
+                return number
+        return None
+
+
 class LessonPlanFilterList(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
@@ -2097,7 +2364,7 @@ class LessonPlanFilterList(GenericAPIView):
             lesson_plan_objs = lesson_plan_objs.filter(status=status)
         if search not in (None, ""):
             lesson_plan_objs = lesson_plan_objs.filter(
-                Q(title__icontains=search)
+                  Q(title__icontains=search)
                 | Q(teaching_methodology__icontains=search)
                 | Q(objectives__icontains=search)
             )

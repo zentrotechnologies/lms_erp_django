@@ -23,21 +23,18 @@ urlpatterns = [
         path('deactivate-subject',v.DeactivateSubject.as_view(),name='post'),
         path('activate-subject',v.ActivateSubject.as_view(),name='post'),
 
-
-
-
         path('get-course-classes',v.GetCourseClases.as_view(),name='post'),
         path('get-class-semesters',v.GetClassSemesters.as_view(),name='post'),
         path('get-course-semesters',v.GetCourseSemesters.as_view(),name='post'),
         path('subject-list-by-course-and-semester',v.SubjectListByCourseAndSemester.as_view(),name='post'),
         path('get-faculty-subjects-by-academic-year-course-class-semester',v.GetFacultySubjectsByAcademicYearCourseClassSemester.as_view(),name='post'),
-
         path('allocate-subjects-to-student',v.AllocateSubjectToStudent.as_view(),name='post'),
 
 
-
-
         path('bulk-upload-lesson-plan',v.BulkUploadLessonPlan.as_view(),name='post'),
+        path('upload-study-material',v.UploadStudyMaterial.as_view(),name='post'),
+
+        path('bulk-upload-lesson-plan-lectures',v.BulkUploadLessonPlanLectures.as_view(),name='bulk-upload-lesson-plan-lectures'),
         path('lesson-plan-filter-list',v.LessonPlanFilterList.as_view(),name='post'),
         path('get-lesson-plan-details',v.GetLessonPlanDetails.as_view(),name='post'),
         path('delete-lesson-plan',v.DeleteLessonPlan.as_view(),name='post'),

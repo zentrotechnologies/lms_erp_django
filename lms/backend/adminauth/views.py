@@ -196,8 +196,8 @@ class UserLogin(GenericAPIView):
             user_object=Parent.objects.filter(Q(isActive=True,username=username)|Q(isActive=True,email=username))
         else:
             user_object = UserAdmin.objects.filter(Q(isActive=True,username=username)|Q(isActive=True,email=username)).first()
-        if user_object is None:
 
+        if user_object is None:
             response_={
                 "n": 0,                    
                 "msg": 'User not found',
@@ -211,28 +211,37 @@ class UserLogin(GenericAPIView):
                 return Response(response_,status=200)
         else:
             designation_name='NA'
+            designation_id=0
             if role_obj.id == 6:
                 user_ser = CandidateSerializer(user_object)
                 designation_name="Student"
             elif role_obj.id == 7:
                 user_ser = ParentSerializer(user_object)
                 designation_name="Parent"
-            elif role_obj.id == 5:
-
+            elif user_object.role == 5:
+                designation_id=user_object.designation
                 user_ser = CustomUserAdminSerializer(user_object)
                 designation_name=user_ser.data['designation_name']
             else:
                 designation_name="Admin"
+                designation_id=user_object.designation
                 user_ser = UserAdminSerializer(user_object)
 
 
             check_user_password = check_password(password,user_object.password)
             if check_user_password == True:
                 role = user_object.role
+                print("designation_id",designation_id)
+                print("designation_name",designation_name)
+                print("user_object.role",user_object.role)
                 deactive_user_token = UserAdminToken.objects.filter(user_id=user_object.id).update(isActive=False)           
                 user_token= UserAdminToken.objects.create(user_id=user_object.id,authToken=user_object.token)
-                menuobj = MenuDetails.objects.filter(isActive=True,user_type__icontains = str(user_object.user_type)).order_by('sort_order')
+
+                menuIds = list(Permissions.objects.filter(role_id=designation_id, isActive=True).order_by('menu_id').values_list('menu_id',flat=True))
+                menuobj = MenuDetails.objects.filter(id__in=menuIds,isActive=True,).order_by('sort_order')
                 menu_serializer = MenuDetailsSerializer(menuobj, many=True)
+
+
                 user_data=user_ser.data
                 user_data['designation_name']=designation_name
 
@@ -1082,8 +1091,6 @@ class AddFaculty(GenericAPIView):
         data['source'] = 'admin'    
         data['mobilenumber'] = request_data.get('mobilenumber')    
         data['designation'] = request_data.get('designation')    
-
-            
         data['dob'] = request_data.get("dob")
         data['marital_status'] = request_data.get("marital_status")
         data['gender'] = request_data.get("gender")
@@ -1096,31 +1103,26 @@ class AddFaculty(GenericAPIView):
         data['pincode'] = request_data.get('pincode')
         data['is_member'] = True
         data['employee_code'] = request_data.get('employee_code')
-
         data['work_group'] = request_data.get("work_group")
         data['department_id'] = request_data.get("department_id")
         data['work_category'] = request_data.get("work_category")
         data['joining_date'] = request_data.get("joining_date")
-
         data['employment_type'] = request_data.get("employment_type")
         data['pf_no'] = request_data.get("pf_no")
         data['pan_number'] = request_data.get("pan_number")
         data['adhar_number'] = request_data.get("adhar_number")
         data['bank_name'] = request_data.get("bank_name")
         data['account_number'] = request_data.get("account_number")
-
-        
         data['years_of_experience'] = request_data.get("years_of_experience")
         data['previous_institute'] = request_data.get("previous_institute")
         data['teaching_experience'] = request_data.get("teaching_experience")
         data['specialization'] = request_data.get("specialization") #json.loads
         data['languages'] = request_data.get("languages")
         data['alternate_mobilenumber'] = request_data.get('alternate_mobilenumber') or None 
-        print("request.user.id",request.user.id)
 
         data = apply_college_faculty_fields(data, request_data, getattr(self, "default_faculty_sub_role", None))
         if data['designation'] is not None and data['designation'] !='':
-            designation_obj=Designation.objects.filter(id=data['designation'],og_code=str(request.user.og_code),isActive=True).first()
+            designation_obj=Designation.objects.filter(id=data['designation'],og_code=str(request.user.og_code),is_active=True).first()
             if designation_obj is not None:
                 if str(designation_obj.role_code).upper()=='HOD':
                     data["faculty_sub_role"]='HOD'
@@ -1162,8 +1164,8 @@ class AddFaculty(GenericAPIView):
             print("error",serializer.errors)
             first_key, first_value = next(iter(serializer.errors.items()))
             response_={
-                            "n": 0,
-                            "msg": first_key+' : '+ first_value[0],
+                        "n": 0,
+                        "msg": first_key+' : '+ first_value[0],
                         "data":[]                     
                     }
             if encryped_header == "1" :
@@ -1370,6 +1372,14 @@ class UpdateFaculty(GenericAPIView):
 
             facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type=5,id=facultyid).first()
             if facultyobj is not None: 
+                if data['designation'] is not None and data['designation'] !='':
+                    designation_obj=Designation.objects.filter(id=data['designation'],og_code=str(request.user.og_code),is_active=True).first()
+                    if designation_obj is not None:
+                        if str(designation_obj.role_code).upper()=='HOD':
+                            data["faculty_sub_role"]='HOD'
+
+
+
                 serializer = UserAdminSerializer(facultyobj,data=data,partial=True)
                 if serializer.is_valid():
                     serializer.save()

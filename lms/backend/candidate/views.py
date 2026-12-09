@@ -2833,6 +2833,7 @@ class AddAdmission(GenericAPIView):
                         signature_url=signature_url,
                         status='Pending',
                         createdBy=str(request.user.id),
+                        og_code=str(request.user.og_code)
                     )
 
                 parent_name = _value('parent_name')
@@ -3479,6 +3480,7 @@ class UpdateAdmission(GenericAPIView):
                             signature_url=_value('signature_url'),
                             status='Pending',
                             createdBy=str(request.user.id),
+                            og_code=str(request.user.og_code)
                         )
 
                 parent_fields = {

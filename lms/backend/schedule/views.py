@@ -3699,7 +3699,10 @@ class AvailableFacultyListByTimeSlotSubject(GenericAPIView):
         class_group_id = template_obj.class_group_id
         course_id =template_obj.course_id
         academic_year_id =template_obj.academic_year_id
-
+        print("semester_id",semester_id)
+        print("class_group_id",class_group_id)
+        print("course_id",course_id)
+        print("academic_year_id",academic_year_id)
         msg = ""
         validation_status = True
 
@@ -3831,7 +3834,7 @@ class GetFacultyLecturesForTheDay(GenericAPIView):
                 encdata = encrypt_data(json.dumps(data_to_serialize))
                 return Response(encdata, status=200)
             return Response(response_, status=200)
-
+        print("date",date)
         template_ids=list(TimetableTemplate.objects.filter(course_id=course_id,class_group_id=class_id,semester_id=semester_id,academic_year_id=academic_year_id,isActive=True,og_code=str(request.user.og_code),effective_from__lte=date,effective_to__gte=date).values_list('id',flat=True))
 
         print("template_ids",template_ids,str(request.user.id),str(request.user.og_code))

@@ -1,6 +1,6 @@
 from rest_framework import serializers
 from .models import *
-
+from usermanagement.models import Designation
 class UserAdminSerializer(serializers.ModelSerializer):
     class Meta:
         model = UserAdmin
@@ -55,9 +55,9 @@ class CustomUserAdminSerializer(serializers.ModelSerializer):
     designation_name = serializers.SerializerMethodField()
     def get_designation_name(self, obj):
         if str(obj.designation) is not None and str(obj.designation) !='':
-            cor_obj=Country.objects.filter(id=obj.designation,isActive=True).first()
+            cor_obj=Designation.objects.filter(id=obj.designation,is_active=True).first()
             if cor_obj is not None:
-                return cor_obj.name
+                return cor_obj.role_name
             else:
                 return ''
         else:

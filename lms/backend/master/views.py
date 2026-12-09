@@ -1189,6 +1189,7 @@ class UpdateDepartment(GenericAPIView):
         data['id'] = request_data.get('id')
         if data['id'] is not None:
             data['department_name'] = request_data.get('department_name')
+            data['department_code'] = request_data.get('department_code')
             data['tags'] = request_data.get('tags')
         
             obj = Department.objects.filter(isActive=True,og_code=str(request.user.og_code)).exclude(id=data['id'])
@@ -1208,7 +1209,7 @@ class UpdateDepartment(GenericAPIView):
                         return Response(response_,status=200)
             d_obj=Department.objects.filter(id=data['id'],isActive=True,og_code=str(request.user.og_code)).first()
             if d_obj is not None:
-                serializer = DepartmentSerializer(d_obj,data=data)
+                serializer = DepartmentSerializer(d_obj,data=data,partial=True)
                 if serializer.is_valid():
                     serializer.save()
                     response_={
@@ -5801,7 +5802,7 @@ class AddAcademicYear(GenericAPIView):
         duplicate = AcademicYear.objects.filter(
             isActive=True,
             academic_year_name__iexact=str(name).strip(),og_code=str(request.user.og_code)
-).first()
+            ).first()
 
         if duplicate is not None:
             return phase_one_response(request, {
@@ -5810,20 +5811,6 @@ class AddAcademicYear(GenericAPIView):
                 "data": {},
             })
 
-        if start_date and end_date and start_date > end_date:
-            return phase_one_response(request, {
-                "n": 0,
-                "msg": "Start date cannot be after end date.",
-                "data": {},
-            })
-
-        is_current = request_data.get("is_current", False)
-
-        if is_current:
-            AcademicYear.objects.filter(
-                isActive=True,
-                is_current=True,og_code=str(request.user.og_code),
-    ).update(is_current=False)
 
         data = {
             "academic_year_name": str(name).strip(),
@@ -5831,11 +5818,11 @@ class AddAcademicYear(GenericAPIView):
             "end_date": end_date,
             "admission_start_date": request_data.get(
                 "admission_start_date"
-    ),
+            ),
             "admission_end_date": request_data.get(
                 "admission_end_date"
-    ),
-            "is_current": is_current,
+            ),
+            "is_current": False,
             "status": request_data.get("status", True),
             "createdBy": str(request.user.id),
             "og_code":str(request.user.og_code)
@@ -5843,21 +5830,73 @@ class AddAcademicYear(GenericAPIView):
 
         serializer = AcademicYearSerializer(data=data)
 
-        if serializer.is_valid():
-            serializer.save()
-
+        if not serializer.is_valid():
             return phase_one_response(request, {
-                "n": 1,
-                "msg": "Academic year added successfully.",
-                "data": serializer.data,
+                "n": 0,
+                "msg": "Academic year not added.",
+                "data": serializer.errors,
             })
 
-        return phase_one_response(request, {
-            "n": 0,
-            "msg": "Academic year not added.",
-            "data": serializer.errors,
-        })
+        validated = serializer.validated_data
+        academic_start = validated.get("start_date")
+        academic_end = validated.get("end_date")
+        admission_start = validated.get("admission_start_date")
+        admission_end = validated.get("admission_end_date")
 
+        if academic_start is not None and academic_end is not None:
+            if academic_start > academic_end:
+                return phase_one_response(request, {
+                    "n": 0,
+                    "msg": "Start date cannot be after end date.",
+                    "data": {},
+                })
+
+        admission_dates = {
+            "admission_start_date": admission_start,
+            "admission_end_date": admission_end,
+        }
+        errors = {}
+
+        for field, date in admission_dates.items():
+            if date is None:
+                continue
+
+            if academic_start is None or academic_end is None:
+                errors[field] = ["Academic start and end dates are required."]
+            elif not academic_start <= date <= academic_end:
+                errors[field] = ["Date must fall within the academic year."]
+
+        if (
+            admission_start is not None
+            and admission_end is not None
+            and admission_start > admission_end
+        ):
+            errors.setdefault("admission_end_date", []).append(
+                "Admission end date cannot be before admission start date."
+            )
+
+        if errors:
+            return phase_one_response(request, {
+                "n": 0,
+                "msg": "Invalid admission dates.",
+                "data": errors,
+            })
+
+        with transaction.atomic():
+            if validated.get("is_current", False):
+                AcademicYear.objects.filter(
+                    isActive=True,
+                    is_current=True,
+                    og_code=str(request.user.og_code),
+                ).update(is_current=False)
+
+            serializer.save()
+
+        return phase_one_response(request, {
+            "n": 1,
+            "msg": "Academic year added successfully.",
+            "data": serializer.data,
+        })
 class SetCurrentAcademicYear(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
@@ -6166,7 +6205,7 @@ class AcademicYearListByActive(GenericAPIView):
 
         is_active = request_data.get('is_active')
 
-        academic_year_obj = AcademicYear.objects.filter(isActive=True,og_code=str(request.user.og_code)).order_by(
+        academic_year_obj = AcademicYear.objects.filter(isActive=True,og_code=str(request.user.og_code),status=True).order_by(
             '-is_current',
             '-start_date',
             '-id'
@@ -6760,13 +6799,13 @@ class ChangeAcademicYearStatus(GenericAPIView):
         if (
             academic_year_obj.is_current
             and academic_year_obj.status
-):
+            ):
             response_ = {
                 "n": 0,
                 "msg": (
                     "Current academic year "
                     "cannot be deactivated."
-        ),
+                    ),
                 "data": {}
             }
 
@@ -6774,14 +6813,14 @@ class ChangeAcademicYearStatus(GenericAPIView):
                 data_to_serialize = (
                     convert_decimals_to_float(
                         response_
+                )
             )
-        )
 
                 encdata = encrypt_data(
                     json.dumps(
                         data_to_serialize
-            )
-        )
+                    )
+                )
 
                 return Response(
                     encdata,

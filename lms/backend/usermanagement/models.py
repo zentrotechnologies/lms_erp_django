@@ -9,7 +9,7 @@ import uuid
 from helpers.models import TrackingModel
 
 
-class Roles(models.Model):
+class Roles(TrackingModel):
     role_code = models.CharField(max_length=50, unique=True, db_index=True)
     role_name = models.CharField(max_length=100)
     description = models.TextField(null=True, blank=True)
@@ -23,7 +23,7 @@ class Roles(models.Model):
         return self.role_name
 
 
-class Designation(models.Model):
+class Designation(TrackingModel):
     role_code = models.CharField(max_length=50,db_index=True)
     role_name = models.CharField(max_length=100)
     description = models.TextField(null=True, blank=True)

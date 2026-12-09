@@ -217,10 +217,10 @@ class FacultyCourseAllocation(TrackingModel):
 
 class LessonPlan(TrackingModel):
     STATUS_CHOICES = (
-                ("PENDING", "PENDING"),
-                ("INCOMPLETE", "INCOMPLETE"),
-                ("COMPLETE", "COMPLETE"),
-            )
+        ("PENDING", "PENDING"),
+        ("INCOMPLETE", "INCOMPLETE"),
+        ("COMPLETE", "COMPLETE"),
+    )
     academic_year_id = models.BigIntegerField(db_index=True)
     course_id = models.BigIntegerField(db_index=True)
     class_id = models.BigIntegerField(db_index=True)
