@@ -25,7 +25,7 @@ from enrollments.serializers import *
 from adminauth.serializers import *
 from attendance.models import *
 from attendance.serializers import *
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from django.utils import timezone
 
 def resolve_faculty_name(faculty_id):
@@ -3737,7 +3737,11 @@ class AvailableFacultyListByTimeSlotSubject(GenericAPIView):
 
 
 
-        faculty_ids=list(FacultyCourseAllocation.objects.filter(academic_year_id=academic_year_id,isActive=True,og_code=str(request.user.og_code),course_id=course_id,subject_id=subject_id).values_list('faculty_id',flat=True))
+        faculty_ids=list(FacultyCourseAllocation.objects.filter(
+            Q(semester_id=semester_id) | Q(semester_id__isnull=True),
+            academic_year_id=academic_year_id, isActive=True, og_code=str(request.user.og_code),
+            course_id=course_id, subject_id=subject_id,
+        ).values_list('faculty_id', flat=True))
         print("faculty_ids",faculty_ids)
 
         faculty_objs=UserAdmin.objects.filter(id__in=faculty_ids,isActive=True,og_code=str(request.user.og_code))
@@ -3834,33 +3838,49 @@ class GetFacultyLecturesForTheDay(GenericAPIView):
                 encdata = encrypt_data(json.dumps(data_to_serialize))
                 return Response(encdata, status=200)
             return Response(response_, status=200)
-        print("date",date)
-        template_ids=list(TimetableTemplate.objects.filter(course_id=course_id,class_group_id=class_id,semester_id=semester_id,academic_year_id=academic_year_id,isActive=True,og_code=str(request.user.og_code),effective_from__lte=date,effective_to__gte=date).values_list('id',flat=True))
+        try:
+            lecture_date = datetime.strptime(str(date), '%Y-%m-%d').date()
+            academic_year_id, course_id, class_id, semester_id, subject_id = (
+                int(value) for value in (academic_year_id, course_id, class_id, semester_id, subject_id)
+            )
+        except (TypeError, ValueError):
+            response_ = {"n": 0, "msg": "Provide a valid lecture date and academic selection.", "data": []}
+            if encrypted_header == "1":
+                return Response(encrypt_data(json.dumps(response_)))
+            return Response(response_)
 
-        print("template_ids",template_ids,str(request.user.id),str(request.user.og_code))
-        slot_objs=TimetableSlot.objects.filter(timetable_template_id__in=template_ids,subject_id=subject_id,isActive=True,og_code=str(request.user.og_code),faculty_id=str(request.user.id))
-        print("slot_objs",slot_objs.count())
-
-        slot_serializer = TimetableSlotSerializer(slot_objs,many=True)
-        subject_query = Subject.objects.filter(isActive=True,og_code=str(request.user.og_code))
-        # subject_query = Subject.objects.filter(isActive=True,og_code=str(request.user.og_code))
-        # subject_query = Subject.objects.filter(isActive=True,og_code=str(request.user.og_code))
-        
-        for i in slot_serializer.data:
-            subject_obj=subject_query.filter(id=i['subject_id'],isActive=True).first()
-            if subject_obj is not None:
-                i['subject_name'] = subject_obj.subject_name
-            else:
-                i['subject_name'] = ""
-
-
-
-
+        og_code = str(request.user.og_code)
+        faculty_id = str(request.user.id)
+        templates = TimetableTemplate.objects.filter(
+            Q(effective_from__isnull=True) | Q(effective_from__lte=lecture_date),
+            Q(effective_to__isnull=True) | Q(effective_to__gte=lecture_date),
+            course_id=course_id, class_group_id=class_id, semester_id=semester_id,
+            academic_year_id=academic_year_id, isActive=True, og_code=og_code,
+        )
+        slots = TimetableSlot.objects.filter(
+            timetable_template_id__in=templates.values('id'), subject_id=str(subject_id),
+            day_of_week=lecture_date.weekday(), faculty_id=faculty_id, isActive=True, og_code=og_code,
+        ).order_by('period_number', 'id')
+        entries = dict(LectureEntry.objects.filter(
+            timetable_slot_id__in=slots.values('id'), lecture_date=lecture_date,
+            faculty_id=faculty_id, og_code=og_code, isActive=True,
+        ).values_list('timetable_slot_id', 'id'))
+        executed_units = {}
+        for entry_id, unit_id in LessonPlanExecution.objects.filter(
+            lecture_entry_id__in=entries.values(), isActive=True, og_code=og_code,
+        ).values_list('lecture_entry_id', 'lesson_plan_unit_id'):
+            executed_units.setdefault(entry_id, []).append(unit_id)
+        subject_name = Subject.objects.filter(pk=subject_id, og_code=og_code, isActive=True).values_list('subject_name', flat=True).first()
+        data = TimetableSlotSerializer(slots, many=True).data
+        for slot in data:
+            slot['subject_name'] = subject_name or ''
+            slot['lecture_entry_id'] = entries.get(slot['id'])
+            slot['executed_unit_ids'] = executed_units.get(slot['lecture_entry_id'], [])
 
         response_={
                     "n": 1,
                     "msg": 'Faculty Lecture list found successfully',
-                    "data":slot_serializer.data                        
+                    "data": data,
                 }
         if encrypted_header == "1" :
             data_to_serialize = convert_decimals_to_float(response_)
@@ -3870,7 +3890,22 @@ class GetFacultyLecturesForTheDay(GenericAPIView):
             return Response(response_,status=200)
 
 
-class SaveNewLectureEntry(GenericAPIView):
+def update_lesson_plan_progress(plan, faculty_id, now):
+    statuses = list(LessonPlanUnit.objects.filter(
+        lesson_plan_id=plan.id, isActive=True, og_code=plan.og_code,
+    ).values_list('status', flat=True))
+    if statuses and all(status == 'COMPLETE' for status in statuses):
+        plan.status = 'COMPLETE'
+    elif any(status in ('INCOMPLETE', 'COMPLETE') for status in statuses):
+        plan.status = 'INCOMPLETE'
+    else:
+        plan.status = 'PENDING'
+    plan.updatedAt = now
+    plan.updatedBy = faculty_id
+    plan.save(update_fields=['status', 'updatedAt', 'updatedBy'])
+
+
+class LectureEntryResponseView(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
@@ -3890,6 +3925,8 @@ class SaveNewLectureEntry(GenericAPIView):
 
         return Response(payload, status=200)
 
+
+class SaveNewLectureEntry(LectureEntryResponseView):
     def post(self, request):
         request_data, error_response = handle_request_body(request)
         if error_response:
@@ -3961,9 +3998,6 @@ class SaveNewLectureEntry(GenericAPIView):
         try:
             with transaction.atomic():
                 # Serialize saves for the same slot, including duplicates.
-                print("timetable_slot_id",values["timetable_slot_id"])
-                print("subject_id",str(values["subject_id"]))
-                print("faculty_id",faculty_id)
                 slot = (
                     TimetableSlot.objects.select_for_update()
                     .filter(
@@ -3998,13 +4032,8 @@ class SaveNewLectureEntry(GenericAPIView):
                         "academic year, course, class, and semester."
                     )
 
-                # day_of_week: Monday=0, Sunday=6.
-                print("slot.day_of_week",slot.day_of_week)
-                print("lecture_date.weekday()",lecture_date.weekday())
-                # if slot.day_of_week != lecture_date.weekday():
-                #     raise ValueError(
-                #         "Lecture date does not match the timetable day."
-                #     )
+                if slot.day_of_week != lecture_date.weekday():
+                    raise ValueError("Lecture date does not match the timetable day.")
 
                 if (
                     template.effective_from
@@ -4070,6 +4099,9 @@ class SaveNewLectureEntry(GenericAPIView):
                         raise ValueError(
                             f"Unit {unit.id} is already complete."
                         )
+
+                    if item['status'] == 'COMPLETE' and unit.status != 'INCOMPLETE':
+                        raise ValueError(f"Record execution for unit {unit.id} before marking it complete.")
 
                     if (
                         unit.planned_start_date
@@ -4206,6 +4238,7 @@ class SaveNewLectureEntry(GenericAPIView):
                     execution_data.append({
                         "execution_id": execution.id,
                         "unit_id": unit.id,
+                        "lesson_plan_id": unit.lesson_plan_id,
                         "status": unit.status,
                         "lecture_count": str(credit),
                         "completed_lectures": str(
@@ -4217,31 +4250,7 @@ class SaveNewLectureEntry(GenericAPIView):
 
                 for plan_id in sorted(affected_plan_ids):
                     plan = plan_map[plan_id]
-                    statuses = list(
-                        LessonPlanUnit.objects.filter(
-                            lesson_plan_id=plan_id,
-                            isActive=True,
-                            og_code=og_code,
-                        ).values_list("status", flat=True)
-                    )
-
-                    if statuses and all(
-                        status == "COMPLETE" for status in statuses
-                    ):
-                        plan.status = "COMPLETE"
-                    elif any(
-                        status in ("INCOMPLETE", "COMPLETE")
-                        for status in statuses
-                    ):
-                        plan.status = "INCOMPLETE"
-                    else:
-                        plan.status = "PENDING"
-
-                    plan.updatedAt = now
-                    plan.updatedBy = faculty_id
-                    plan.save(update_fields=[
-                        "status", "updatedAt", "updatedBy"
-                    ])
+                    update_lesson_plan_progress(plan, faculty_id, now)
 
                     plan_data.append({
                         "lesson_plan_id": plan.id,
@@ -4268,16 +4277,65 @@ class SaveNewLectureEntry(GenericAPIView):
 
 
 
+class CompleteSavedLectureUnit(LectureEntryResponseView):
+    def post(self, request):
+        request_data, error = handle_request_body(request)
+        if error:
+            return error
+        try:
+            lecture_id = serializers.IntegerField(min_value=1).run_validation(request_data.get('lecture_entry_id'))
+            unit_id = serializers.IntegerField(min_value=1).run_validation(request_data.get('unit_id'))
+        except serializers.ValidationError:
+            return self._respond(request, 0, 'Select a saved lecture and an executed lesson plan unit')
+
+        og_code = str(request.user.og_code)
+        faculty_id = str(request.user.id)
+        with transaction.atomic():
+            lecture = LectureEntry.objects.filter(pk=lecture_id, faculty_id=faculty_id, og_code=og_code, isActive=True).first()
+            if lecture is None:
+                return self._respond(request, 0, 'Saved lecture not found')
+            execution = LessonPlanExecution.objects.filter(
+                lecture_entry_id=lecture.id, lesson_plan_unit_id=unit_id, og_code=og_code, isActive=True,
+            ).first()
+            if execution is None:
+                return self._respond(request, 0, 'This unit was not executed in the selected lecture')
+
+            plan = LessonPlan.objects.select_for_update().filter(
+                pk=execution.lesson_plan_id, prepared_by=faculty_id, og_code=og_code, isActive=True,
+            ).first()
+            unit = LessonPlanUnit.objects.select_for_update().filter(
+                pk=unit_id, lesson_plan_id=execution.lesson_plan_id, og_code=og_code, isActive=True,
+            ).first()
+            if plan is None or unit is None:
+                return self._respond(request, 0, 'Lesson plan unit not found')
+            if unit.status == 'COMPLETE':
+                return self._respond(request, 1, 'Lesson plan unit is already complete')
+            if unit.status != 'INCOMPLETE':
+                return self._respond(request, 0, 'Only executed, incomplete units can be marked complete')
+
+            now = timezone.now()
+            unit.status = 'COMPLETE'
+            unit.updatedAt = now
+            unit.updatedBy = faculty_id
+            unit.save(update_fields=['status', 'updatedAt', 'updatedBy'])
+            update_lesson_plan_progress(plan, faculty_id, now)
+
+        return self._respond(request, 1, 'Lesson plan unit marked complete')
+
+
 class GetStidentsListForTheLecture(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
-    def _respond(self, request, n, msg, data=None):
+    def _respond(self, request, n, msg, data=None, lecture=None):
         response_ = {
             "n": n,
             "msg": msg,
             "data": [] if data is None else data,
         }
+
+        if lecture is not None:
+            response_["lecture"] = lecture
 
         if request.headers.get("encrypted") == "1":
             encdata = encrypt_data(
@@ -4391,122 +4449,77 @@ class GetStidentsListForTheLecture(GenericAPIView):
                 request, 0, "Please mark lecture entry first."
             )
 
-        allocated_student_ids = list(
-            StudentSubjectAllocation.objects.filter(
-                **scope,
-                subject_id=slot.subject_id,
-                isActive=True,
-                og_code=og_code,
-            )
-            .exclude(student_id__isnull=True)
-            .exclude(student_id="")
-            .values_list("student_id", flat=True)
-            .distinct()
-        )
-
-        # Candidate.id is UUID; allocation student_id is a string.
-        valid_student_ids = []
-
-        for student_id in allocated_student_ids:
-            try:
-                valid_student_ids.append(
-                    UUID(str(student_id).strip())
-                )
-            except (ValueError, TypeError, AttributeError):
-                return self._respond(
-                    request,
-                    0,
-                    f"Invalid student UUID in allocation: {student_id}",
-                )
-
-        candidates = Candidate.objects.filter(
-            id__in=valid_student_ids,
-            isActive=True,
-            og_code=og_code,
-        ).order_by("id")
-
-        serializer = CandidateSerializer(candidates, many=True)
-        candidate_data = [dict(item) for item in serializer.data]
-        candidate_ids = [
-            str(item["id"]) for item in candidate_data
-        ]
-
-        # CandidateAttendance stores these IDs as strings.
-        attendance_scope = {
-            field: str(value)
-            for field, value in scope.items()
-        }
-
+        attendance_scope = {field: str(value) for field, value in scope.items()}
         attendance_history = CandidateAttendance.objects.filter(
             **attendance_scope,
-            candidate_id__in=candidate_ids,
-            subject_id=str(slot.subject_id),
-            attendance_date__lte=lecture_date,
-            isActive=True,
-            og_code=og_code,
+            subject_id=str(slot.subject_id), attendance_date__lte=lecture_date,
+            isActive=True, og_code=og_code,
+        )
+        current = {
+            row.candidate_id: row for row in attendance_history.filter(
+                timetable_slot_id=str(slot.id), attendance_date=lecture_date, faculty_id=faculty_id,
+            ).order_by('id')
+        }
+        candidate_ids = []
+        for candidate_id in current:
+            try:
+                candidate_ids.append(UUID(str(candidate_id)))
+            except (TypeError, ValueError):
+                continue
+
+        candidates = Candidate.objects.filter(
+            id__in=candidate_ids, isActive=True, og_code=og_code,
+        ).order_by('roll_number', 'first_name', 'last_name', 'id').values(
+            'id', 'first_name', 'middle_name', 'last_name', 'abc_id', 'roll_number',
+            'admission_number', 'university_prn', 'profile_pic',
         )
 
-        # Percentage across all lectures for this subject/class.
+        # Saving a lecture initializes attendance as absent. Only marked
+        # records, including older present records, count in the percentage.
         summary_map = {
-            row["candidate_id"]: row
-            for row in (
-                attendance_history.values("candidate_id")
-                .annotate(
-                    total_lectures=Count("id"),
-                    present_lectures=Count(
-                        "id", filter=Q(absent=False)
-                    ),
-                    absent_lectures=Count(
-                        "id", filter=Q(absent=True)
-                    ),
-                )
+            row['candidate_id']: row for row in attendance_history.filter(
+                Q(updatedAt__isnull=False) | Q(absent=False), candidate_id__in=current,
+            ).order_by().values('candidate_id').annotate(
+                total=Count('id'), present=Count('id', filter=Q(absent=False)),
             )
         }
 
-        # Status for the selected slot and date only.
-        current_attendance_map = {
-            attendance.candidate_id: attendance
-            for attendance in attendance_history.filter(
-                timetable_slot_id=str(slot.id),
-                attendance_date=lecture_date,
-                faculty_id=faculty_id,
-            )
-        }
-
+        candidate_data = list(candidates)
         for student in candidate_data:
-            student_id = str(student["id"])
+            student_id = str(student['id'])
+            student['id'] = student_id
+            attendance = current[student_id]
             summary = summary_map.get(student_id, {})
-            attendance = current_attendance_map.get(student_id)
+            total = summary.get('total', 0)
+            present = summary.get('present', 0)
+            marked = attendance.updatedAt is not None or not attendance.absent
 
-            total = summary.get("total_lectures", 0)
-            present = summary.get("present_lectures", 0)
-            absent = summary.get("absent_lectures", 0)
-
-            student["total_lectures"] = total
-            student["present_lectures"] = present
-            student["absent_lectures"] = absent
-            student["attendance_percentage"] = (
-                round(present * 100 / total, 2)
-                if total else 0.0
+            student.update(
+                total_lectures=total,
+                present_lectures=present,
+                absent_lectures=total - present,
+                attendance_percentage=round(present * 100 / total, 2) if total else None,
+                attendance_id=attendance.id,
+                absent=attendance.absent if marked else None,
+                status=('Absent' if attendance.absent else 'Present') if marked else 'Not Marked',
             )
 
-            student["attendance_id"] = (
-                attendance.id if attendance else None
-            )
-            student["absent"] = (
-                attendance.absent if attendance else None
-            )
-            student["status"] = (
-                ("Absent" if attendance.absent else "Present")
-                if attendance else "Not Marked"
-            )
-
-        return self._respond(
-            request,
-            1,
-            "Candidate list found successfully.",
-            candidate_data,
-        )
+        lecture = {
+            **scope,
+            'id': lecture_entry.id,
+            'date': lecture_date.isoformat(),
+            'timetable_slot_id': slot.id,
+            'period_number': slot.period_number,
+            'start_time': lecture_entry.start_time,
+            'end_time': lecture_entry.end_time,
+            'subject_name': Subject.objects.filter(pk=slot.subject_id, og_code=og_code).values_list('subject_name', flat=True).first(),
+            'class_name': ClassGroup.objects.filter(pk=lecture_entry.class_id, og_code=og_code).values_list('class_name', flat=True).first(),
+            'course_name': Course.objects.filter(pk=lecture_entry.course_id, og_code=og_code).values_list('course_name', flat=True).first(),
+            'semester_name': Semester.objects.filter(pk=lecture_entry.semester_id).values_list('semester_name', flat=True).first(),
+            'academic_year_name': AcademicYear.objects.filter(pk=lecture_entry.academic_year_id).values_list('academic_year_name', flat=True).first(),
+            'subject_id': int(slot.subject_id),
+        }
+        return self._respond(request, 1, 'Candidate list found successfully.', candidate_data, lecture)
 
 
 class ExecutedLectureFilterSerializer(serializers.Serializer):

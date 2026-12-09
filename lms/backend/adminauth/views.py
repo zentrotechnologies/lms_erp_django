@@ -1183,10 +1183,11 @@ class FacultyList(GenericAPIView):
         if 'encrypted' in request.headers.keys():
             encryped_header = request.headers.get('encrypted')
         og_code = str(request.user.og_code)
-        if request.user.role==3:
-            facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type=5,college_id=str(request.user.id)).order_by('-id')
-        else:
-            facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type=5).order_by('-id')
+        
+
+        facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type__in=[5,1,3]).order_by('-id')
+
+        print("facultyobj",facultyobj.count())
         
         faculty_sub_role = getattr(self, "faculty_sub_role", None) or request.GET.get("faculty_sub_role")
         if faculty_sub_role is not None and faculty_sub_role != "":
@@ -1194,14 +1195,14 @@ class FacultyList(GenericAPIView):
 
         
         facultyser = UserAdminSerializer(facultyobj,many=True)
-        for i in facultyser.data:
-            country_object = Country.objects.filter(id=i['country']).first()
-            if country_object is not None:
-                i['country_name'] = country_object.name
-            else:
-                i['country_name'] = ""
+        faculty_data = facultyser.data
+        for field, model in (("country", Country), ("state", State), ("city", Cities)):
+            location_ids = {employee[field] for employee in faculty_data if employee[field] is not None}
+            names = dict(model.objects.filter(pk__in=location_ids).values_list("pk", "name"))
+            for employee in faculty_data:
+                employee[f"{field}_name"] = names.get(employee[field], "")
 
-
+        for i in faculty_data:
             department_object = Department.objects.filter(id=i['department_id']).first()
             if department_object is not None:
                 i['department_name'] = department_object.department_name
@@ -1224,7 +1225,7 @@ class FacultyList(GenericAPIView):
         response_={
                     "n": 1,
                     "msg": 'Faculty list found successfully',
-                    "data":facultyser.data                        
+                    "data":faculty_data
                 }
         if encryped_header == "1" :
             data_to_serialize = convert_decimals_to_float(response_)
@@ -1340,7 +1341,7 @@ class UpdateFaculty(GenericAPIView):
             data['specialization'] = request_data.get("specialization") #json.loads
             data['languages'] = request_data.get("languages")
             data['alternate_mobilenumber'] = request_data.get('alternate_mobilenumber') or None 
-                
+            print("data",data)
             email_object = UserAdmin.objects.filter(isActive=True,email=data['email']).exclude(id=facultyid).first()
             if email_object is not None:
                 response_={
@@ -1363,6 +1364,7 @@ class UpdateFaculty(GenericAPIView):
                             "msg": 'Mobile number already exists',
                             "data":[],                  
                         }
+                
                 if encryped_header == "1" :
                     data_to_serialize = convert_decimals_to_float(response_)
                     encdata = encrypt_data(json.dumps(data_to_serialize))
@@ -1370,7 +1372,7 @@ class UpdateFaculty(GenericAPIView):
                 else:
                     return Response(response_,status=200)
 
-            facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type=5,id=facultyid).first()
+            facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type__in=[5,1,3],id=facultyid).first()
             if facultyobj is not None: 
                 if data['designation'] is not None and data['designation'] !='':
                     designation_obj=Designation.objects.filter(id=data['designation'],og_code=str(request.user.og_code),is_active=True).first()

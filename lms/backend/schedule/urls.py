@@ -54,6 +54,7 @@ urlpatterns = [
     path('get-faculty-lectures-for-the-day',v.GetFacultyLecturesForTheDay.as_view(),name='get-faculty-lectures-for-the-day'),
 
     path('save-new-lecture-entry',v.SaveNewLectureEntry.as_view(),name='save-new-lecture-entry'),
+    path('complete-saved-lecture-unit', v.CompleteSavedLectureUnit.as_view(), name='complete-saved-lecture-unit'),
     path('get-students-list-for-the-lecture',v.GetStidentsListForTheLecture.as_view(),name='get-students-list-for-the-lecture'),
     path("executed-lecture-entry-list",v.ExecutedLectureEntryList.as_view(),name="executed-lecture-entry-list",),
 ]

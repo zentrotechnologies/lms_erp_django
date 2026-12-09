@@ -98,7 +98,7 @@ class UserAdmin(AbstractBaseUser, TrackingModel):
     current_status = models.CharField(max_length=50, null=True, blank=True)
     official_email = models.EmailField(_("official email address"), null=True, blank=True)
     pf_no = models.CharField(max_length=100, null=True, blank=True)
-    employee_code = models.CharField(max_length=100, null=True, blank=True, unique=True)
+    employee_code = models.CharField(max_length=100, null=True, blank=True,)
     bank_name  = models.CharField(max_length=250, null=True, blank=True)
     account_number  = models.CharField(max_length=250, null=True, blank=True)
 

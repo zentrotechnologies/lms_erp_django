@@ -15,7 +15,7 @@ from rest_framework import permissions
 from adminauth.jwt import *
 from urllib.parse import unquote
 from django.core.files.storage import default_storage
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.db import transaction
 from django.utils import timezone
 from uuid import UUID
@@ -3780,36 +3780,70 @@ class GetCourseStudentList(GenericAPIView):
                 'data': {}
             }
             return self._respond(encryped_header, response_)
-        print("academic_year_id,course_id,str(request.user.og_code)",academic_year_id,course_id,str(request.user.og_code))
-        student_ids=list(AdmissionApplication.objects.filter(academic_year_id=academic_year_id,course_id=course_id,og_code=str(request.user.og_code)).values_list('candidate_id',flat=True))
-        print("ids",student_ids)
-        student_objs=Candidate.objects.filter(id__in=student_ids,isActive=True,og_code=str(request.user.og_code),)
-        print("student_objs",student_objs)
-        serializer=CandidateSerializer(student_objs,many=True)
-        students_list=serializer.data
+        og_code = str(request.user.og_code)
+        selected_class_id = str(request_data.get('class_id') or '')
+        admissions = AdmissionApplication.objects.filter(
+            academic_year_id=academic_year_id, course_id=course_id, og_code=og_code,
+            isActive=True, candidate_id__isnull=False,
+        ).exclude(candidate_id='').order_by('-createdAt', '-id')
+        admission_classes = {}
+        for student_id, class_id in admissions.values_list('candidate_id', 'class_group_id'):
+            admission_classes.setdefault(student_id, class_id)
 
+        student_objs = Candidate.objects.filter(id__in=admission_classes, isActive=True, og_code=og_code)
+        students_list = []
+        for student in CandidateSerializer(student_objs, many=True).data:
+            class_id = admission_classes.get(student['id']) or student['class_group_id']
+            if selected_class_id and class_id != selected_class_id:
+                continue
+            student['class_group_id'] = class_id
+            students_list.append(student)
 
-        class_base_query=ClassGroup.objects.filter(isActive=True,og_code=str(request.user.og_code))
-        subject_base_query=Subject.objects.filter(isActive=True,og_code=str(request.user.og_code))
-        subject_allocation_base_query=StudentSubjectAllocation.objects.filter(isActive=True,og_code=str(request.user.og_code))
+        class_ids = {student['class_group_id'] for student in students_list if student['class_group_id']}
+        class_names = {
+            str(class_id): name for class_id, name in ClassGroup.objects.filter(
+                id__in=[value for value in class_ids if value.isascii() and value.isdecimal()],
+                og_code=og_code, isActive=True,
+            ).values_list('id', 'class_name')
+        }
+        student_ids = [student['id'] for student in students_list]
+        allocations = StudentSubjectAllocation.objects.filter(
+            student_id__in=student_ids, academic_year_id=academic_year_id, course_id=course_id,
+            semester_id=semester_id, class_id__in=class_names, og_code=og_code, isActive=True,
+        ).values_list('student_id', 'class_id', 'subject_id')
+        subject_ids_by_student = {}
+        for student_id, class_id, subject_id in allocations:
+            subject_ids_by_student.setdefault((student_id, str(class_id)), set()).add(subject_id)
 
-        
+        subject_ids = {subject_id for ids in subject_ids_by_student.values() for subject_id in ids}
+        subjects = Subject.objects.filter(id__in=subject_ids, isActive=True, og_code=og_code).order_by('subject_name', 'id')
+        subject_data = {subject['id']: subject for subject in SubjectSerializer(subjects, many=True).data}
+        subject_order = {subject_id: index for index, subject_id in enumerate(subject_data)}
+
+        # Saving a lecture initializes absent placeholders. Count records that were marked.
+        attendance = CandidateAttendance.objects.filter(
+            Q(updatedAt__isnull=False) | Q(absent=False),
+            candidate_id__in=student_ids, academic_year_id=str(academic_year_id), course_id=str(course_id),
+            semester_id=str(semester_id), class_id__in=class_names, og_code=og_code, isActive=True,
+            attendance_date__lte=timezone.localdate(),
+        ).order_by().values('candidate_id', 'class_id').annotate(
+            total=Count('id'), present=Count('id', filter=Q(absent=False)),
+        )
+        attendance_by_student = {(row['candidate_id'], row['class_id']): row for row in attendance}
 
         for student in students_list:
-            subject_ids=list(subject_allocation_base_query.filter(academic_year_id=student['academic_year_id'],og_code=str(request.user.og_code),student_id=student['id'],course_id=student['course_id'],semester_id=student['semester_id'],class_id=student['class_group_id'],).values_list('subject_id',flat=True))
-            subject_objs=subject_base_query.filter(id__in=subject_ids,isActive=True,og_code=str(request.user.og_code))
-            subject_serializer=SubjectSerializer(subject_objs,many=True)
-            student['subjects']=subject_serializer.data
-
-            class_name=class_base_query.filter(id=student['class_group_id']).first()
-            if class_name is not None:
-                student['class_name']=class_name.class_name
-            else:
-                student['class_name']='NA'
-
-
-
-
+            class_id = student['class_group_id']
+            key = (student['id'], class_id)
+            assigned_ids = subject_ids_by_student.get(key, set()).intersection(subject_data)
+            student['subjects'] = [subject_data[subject_id] for subject_id in sorted(assigned_ids, key=subject_order.get)]
+            student['subject_count'] = len(student['subjects'])
+            student['class_name'] = class_names.get(class_id, 'NA')
+            summary = attendance_by_student.get(key, {})
+            total = summary.get('total', 0)
+            present = summary.get('present', 0)
+            student['total_lectures'] = total
+            student['present_lectures'] = present
+            student['attendance_percentage'] = round(present * 100 / total, 2) if total else None
 
         response_ = {
             "n": 1,

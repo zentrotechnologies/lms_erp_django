@@ -47,7 +47,7 @@ class Course(TrackingModel):
         ("PRACTICAL", "Practical"),
         ("PROJECT", "Project"),
         ("ELECTIVE", "Elective"),
-        ("THEORY+PRACTICAL", "Theory+Practical"),
+        ("THEORY+PRACTICAL", "Theory + Practical"),
     )
 
     course_name = models.CharField(max_length=255, null=True, blank=True)
@@ -201,6 +201,7 @@ class FacultyCourseAllocation(TrackingModel):
     academic_year_id = models.BigIntegerField(db_index=True)
     faculty_id = models.CharField(max_length=255, db_index=True)
     course_id = models.BigIntegerField(db_index=True)
+    semester_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     subject_id = models.BigIntegerField(db_index=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
 

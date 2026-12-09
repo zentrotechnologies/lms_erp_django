@@ -76,7 +76,13 @@ MIDDLEWARE = [
 
 ]
 CORS_ALLOW_ALL_ORIGINS = False
-CORS_ALLOWED_ORIGINS = ['http://127.0.0.1:8000','http://127.0.0.1:8001','http://127.0.0.1:8002']
+CORS_ALLOWED_ORIGINS = [
+    'http://127.0.0.1:8000',
+    'http://127.0.0.1:8001',
+    'http://127.0.0.1:8002',
+    'http://localhost:4200',
+    'http://127.0.0.1:4200',
+]
 CORS_ALLOW_HEADERS = ['accept', 'accept-encoding', 'authorization', 'content-type',
                       'dnt', 'origin', 'user-agent', 'x-csrftoken', 'x-requested-with',
                       'access-control-allow-methods', 'access-control-allow-origin', 'access-control-allow-headers','sessionid','encrypted']

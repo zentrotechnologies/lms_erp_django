@@ -13,7 +13,8 @@ from enrollments.serializers import *
 from .serializers import *
 from master.serializers import *
 from lms.settings import *
-from django.db.models import Case, When, Value, IntegerField, F
+from django.db.models import Case, CharField, Count, F, IntegerField, OuterRef, Q, Subquery, Value, When
+from django.db.models.functions import Cast, Coalesce, Concat
 
 
 def _is_course_active(status):
@@ -21,7 +22,7 @@ def _is_course_active(status):
 from django.contrib.auth.hashers import make_password,check_password
 from adminauth.jwt import *
 from helpers.validations import *
-from rest_framework import permissions
+from rest_framework import permissions, serializers
 from django.db import transaction
 from adminauth.views import save_file,sanitize_filename
 from adminauth.common import convertcreationdate
@@ -1289,128 +1290,154 @@ class AddStudyMaterial(GenericAPIView):
 
 
 
-class UploadStudyMaterial(GenericAPIView):
-    authentication_classes=[UserAdminJWTAuthentication]
+class LectureStudyMaterialContext(GenericAPIView):
+    authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
-    def post(self,request):
-        encryped_header = ""
-        if 'encrypted' in request.headers.keys():
-            encryped_header = request.headers.get('encrypted')
 
-        lesson_plan_unit_id = request.POST.get('lesson_plan_unit_id')
+    def response(self, request, n, message, data=None):
+        payload = {"n": n, "msg": message, "data": data}
+        if request.headers.get("encrypted") == "1":
+            return Response(encrypt_data(json.dumps(payload)))
+        return Response(payload)
 
-        if lesson_plan_unit_id is None or lesson_plan_unit_id =="":
-            response_={
-                    "n": 0,
-                    "msg": 'lesson plan unit id not found',
-                    "data":''
-                }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-        lesson_plan_unit_obj=LessonPlanUnit.objects.filter(id=lesson_plan_unit_id,isActive=True,og_code=str(request.user.og_code)).first()
-        if lesson_plan_unit_obj is None:
-            response_={
-                    "n": 0,
-                    "msg": 'lesson plan unit not found',
-                    "data":''
-                }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
+    def owned_lecture(self, request, lecture_id):
+        return LectureEntry.objects.filter(
+            pk=lecture_id, faculty_id=str(request.user.id), og_code=str(request.user.og_code),
+            isActive=True,
+        ).first()
 
-        lesson_plan_id = lesson_plan_unit_obj.lesson_plan_id
-        lesson_plan_obj=LessonPlan.objects.filter(id=lesson_plan_id,isActive=True,og_code=str(request.user.og_code)).first()
-        if lesson_plan_obj is None:
-            response_={
-                    "n": 0,
-                    "msg": 'lesson plan not found',
-                    "data":''
-                }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
+    def execution_units(self, lecture):
+        executions = LessonPlanExecution.objects.filter(
+            lecture_entry_id=lecture.id, og_code=lecture.og_code, isActive=True,
+        )
+        return LessonPlanUnit.objects.filter(
+            pk__in=executions.values("lesson_plan_unit_id"), og_code=lecture.og_code, isActive=True,
+        ).order_by("lesson_plan_id", "unit_number", "sequence_number", "id")
 
-        academic_year_id = lesson_plan_obj.academic_year_id
-        course_id = lesson_plan_obj.course_id
-        class_id = lesson_plan_obj.class_id
-        semester_id = lesson_plan_obj.semester_id
-        subject_id = lesson_plan_obj.subject_id
-        material_type = request.POST.get('material_type')
-        lecture_entry_id = request.POST.get('lecture_entry_id')
-        
-        
-        filetype = request.POST.get('filetype')
-        filematerialname = request.POST.get('filematerialname')
-        fileInput = request.FILES.get('fileInput')
-        linkInput = request.POST.get('linkInput')
-        userid = str(request.user.id)
-        
-        
-        if course_id is not None and course_id != '':
-            mobj = StudyMaterial.objects.filter(material_label=filematerialname,course_id=course_id,academic_year_id=academic_year_id,class_id=class_id,semester_id=semester_id,subject_id=subject_id,lesson_plan_unit_id=lesson_plan_unit_id,material_type=material_type,og_code=str(request.user.og_code),lecture_entry_id=lecture_entry_id,).first()
-            if mobj is None:
-                course_folder_name = sanitize_filename(course_id)
-                folder_path = os.path.join(settings.MEDIA_ROOT,'media','Study Material',course_folder_name)
-                if lesson_plan_unit_id not in [None, '', 'null']:
-                    try:
-                        lesson_plan_unit_id = lesson_plan_unit_id
-                    except ValueError:
-                        lesson_plan_unit_id = None
+    def post(self, request):
+        request_data, error = handle_request_body(request)
+        if error:
+            return error
+        try:
+            lecture_id = serializers.IntegerField(min_value=1).run_validation(request_data.get("lecture_entry_id"))
+        except serializers.ValidationError:
+            return self.response(request, 0, "Select a saved lecture first")
+        lecture = self.owned_lecture(request, lecture_id)
+        if lecture is None:
+            return self.response(request, 0, "Lecture entry not found")
+
+        units = list(self.execution_units(lecture).values(
+            "id", "lesson_plan_id", "unit_number", "unit_title", "topics",
+        ))
+        plans = {
+            plan['id']: plan for plan in LessonPlan.objects.filter(
+            pk__in={unit["lesson_plan_id"] for unit in units}, og_code=lecture.og_code, isActive=True,
+            ).values('id', 'title', 'subject_id')
+        }
+        units = [unit for unit in units if unit['lesson_plan_id'] in plans]
+        for unit in units:
+            unit['plan_title'] = plans[unit['lesson_plan_id']]['title']
+        return self.response(request, 1, "Lecture lesson plans found", {
+            'scope': {
+                'date': lecture.lecture_date.isoformat(),
+                'academic_year_id': lecture.academic_year_id,
+                'course_id': lecture.course_id,
+                'class_id': lecture.class_id,
+                'semester_id': lecture.semester_id,
+                'subject_id': plans[units[0]['lesson_plan_id']]['subject_id'] if units else None,
+                'timetable_slot_id': lecture.timetable_slot_id,
+            },
+            'units': units,
+        })
+
+
+class StudyMaterialUploadInput(serializers.Serializer):
+    lecture_entry_id = serializers.IntegerField(min_value=1)
+    lesson_plan_unit_id = serializers.IntegerField(min_value=1)
+    title = serializers.CharField(max_length=255)
+    description = serializers.CharField(required=False, allow_blank=True, default="")
+    material_type = serializers.ChoiceField(choices=["FILE", "TEXT", "LINK"])
+    material_text = serializers.CharField(required=False, allow_blank=True, default="")
+    material_link = serializers.URLField(required=False, allow_blank=True, max_length=2048, default="")
+    documents = serializers.ListField(child=serializers.FileField(), required=False, default=list)
+
+    def validate(self, values):
+        material_type = values["material_type"]
+        if material_type == "TEXT" and not values["material_text"]:
+            raise serializers.ValidationError("Enter the study notes")
+        if material_type == "LINK" and not values["material_link"].lower().startswith(("http://", "https://")):
+            raise serializers.ValidationError("Enter an HTTP or HTTPS study material link")
+        if material_type == "FILE":
+            documents = values["documents"]
+            if not documents:
+                raise serializers.ValidationError("Choose at least one file")
+            allowed = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv",
+                       "jpg", "jpeg", "png", "webp", "mp4", "webm", "mp3", "wav", "zip", "rar"}
+            if any(document.name.rpartition(".")[2].lower() not in allowed for document in documents):
+                raise serializers.ValidationError("One or more file types are unsupported")
+        return values
+
+
+class UploadStudyMaterial(LectureStudyMaterialContext):
+    def post(self, request):
+        input_serializer = StudyMaterialUploadInput(data={
+            **{field: request.data[field] for field in StudyMaterialUploadInput().fields if field in request.data},
+            "documents": request.FILES.getlist("documents"),
+        })
+        if not input_serializer.is_valid():
+            field, errors = next(iter(input_serializer.errors.items()))
+            return self.response(request, 0, f"{field}: {errors[0]}")
+
+        values = input_serializer.validated_data
+        lecture = self.owned_lecture(request, values["lecture_entry_id"])
+        if lecture is None:
+            return self.response(request, 0, "Lecture entry not found")
+
+        unit = self.execution_units(lecture).filter(pk=values["lesson_plan_unit_id"]).first()
+        plan = LessonPlan.objects.filter(
+            pk=unit.lesson_plan_id if unit else None, og_code=lecture.og_code, isActive=True,
+            academic_year_id=lecture.academic_year_id, class_id=lecture.class_id,
+            course_id=lecture.course_id, semester_id=lecture.semester_id,
+        ).first()
+        if plan is None:
+            return self.response(request, 0, "Select a lesson plan unit from this lecture")
+
+        stored_files = []
+        try:
+            with transaction.atomic():
+                material = StudyMaterial.objects.create(
+                    og_code=lecture.og_code, faculty_id=lecture.faculty_id, createdBy=lecture.faculty_id,
+                    academic_year_id=lecture.academic_year_id, class_id=lecture.class_id,
+                    course_id=lecture.course_id, semester_id=lecture.semester_id, subject_id=plan.subject_id,
+                    lecture_entry_id=lecture.id, lesson_plan_id=plan.id, lesson_plan_unit_id=unit.id,
+                    title=values["title"], description=values["description"],
+                )
+                kind = values["material_type"]
+                if kind == "FILE":
+                    for index, document in enumerate(values["documents"]):
+                        item = StudyMaterialItem(
+                            study_material_id=material.id, uploaded_by=lecture.faculty_id,
+                            createdBy=lecture.faculty_id, material_label=document.name,
+                            material_type=kind, original_file_name=document.name,
+                            mime_type=(document.content_type or "")[:150], file_size_bytes=document.size,
+                            display_order=index,
+                        )
+                        item.material_file.save(document.name, document, save=False)
+                        stored_files.append((item.material_file.storage, item.material_file.name))
+                        item.save()
                 else:
-                    lesson_plan_unit_id = None
+                    StudyMaterialItem.objects.create(
+                        study_material_id=material.id, uploaded_by=lecture.faculty_id,
+                        createdBy=lecture.faculty_id, material_label=values["title"], material_type=kind,
+                        material_text=values["material_text"] if kind == "TEXT" else "",
+                        material_link=values["material_link"] if kind == "LINK" else "",
+                    )
+        except Exception:
+            for storage, name in stored_files:
+                storage.delete(name)
+            raise
+        return self.response(request, 1, "Study material uploaded successfully", {"id": material.id})
 
-                if filetype != 'link':
-                    file_url=save_file(folder_path,fileInput,request)
-                else:
-                    file_url = ''
-                StudyMaterial.objects.create(subject_id=subject_id,semester_id=semester_id,class_id=class_id,academic_year_id=academic_year_id,course_id=course_id,lesson_plan_unit_id=lesson_plan_unit_id,material_type=filetype,material_link=linkInput,material_file=file_url,material_label=filematerialname,createdBy = userid,og_code=str(request.user.og_code),lecture_entry_id=lecture_entry_id,faculty_id=str(request.user.id))
-
-                response_={
-                        "n": 1,
-                        "msg": 'Course material added  successfully',
-                        "data":''
-                    }
-                if encryped_header == "1" :
-                    data_to_serialize = convert_decimals_to_float(response_)
-                    encdata = encrypt_data(json.dumps(data_to_serialize))
-                    return Response(encdata,status=200)
-                else:
-                    return Response(response_,status=200)
-            else:
-                response_={
-                        "n": 0,
-                        "msg": 'Study Material already exist!',
-                        "data":[]
-                    }
-                if encryped_header == "1" :
-                    data_to_serialize = convert_decimals_to_float(response_)
-                    encdata = encrypt_data(json.dumps(data_to_serialize))
-                    return Response(encdata,status=200)
-                else:
-                    return Response(response_,status=200)
-
-        else:
-            response_={
-                        "n": 0,
-                        "msg": 'Course id not provided',
-                        "data":[]
-                    }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
 
 class GetCourseClases(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
@@ -1765,7 +1792,11 @@ class GetFacultySubjectsByAcademicYearCourseClassSemester(GenericAPIView):
         course_subject_ids=list(CourseSubjects.objects.filter(course_id=course_id,semester_no=semester_id,isActive=True,og_code=str(request.user.og_code)).values_list('subject_id',flat=True))
         print("course_subject_ids",course_subject_ids)
 
-        faculty_subject_ids=list(FacultyCourseAllocation.objects.filter(faculty_id=str(request.user.id),course_id=course_id,academic_year_id=academic_year_id,isActive=True,subject_id__in=course_subject_ids,og_code=str(request.user.og_code)).values_list('subject_id',flat=True))
+        faculty_subject_ids=list(FacultyCourseAllocation.objects.filter(
+            Q(semester_id=semester_id) | Q(semester_id__isnull=True),
+            faculty_id=str(request.user.id), course_id=course_id, academic_year_id=academic_year_id,
+            isActive=True, subject_id__in=course_subject_ids, og_code=str(request.user.og_code),
+        ).values_list('subject_id', flat=True))
         print("faculty_subject_ids",faculty_subject_ids)
 
         subjects_objs=Subject.objects.filter(id__in=faculty_subject_ids,isActive=True)
@@ -1897,27 +1928,31 @@ class AllocateSubjectToStudent(GenericAPIView):
         subject_ids = [subject_id for subject_id in subject_ids if subject_id not in (None, '')]
         student_ids = [student_id for student_id in student_ids if student_id not in (None, '')]
 
-        student_objs=Candidate.objects.filter(id__in=student_ids,isActive=True,og_code=str(request.user.og_code))
-        print("student_objs",student_objs)
-        serializer=CandidateSerializer(student_objs,many=True)
-        for student in serializer.data:
-            StudentSubjectAllocation.objects.filter(course_id=course_id,class_id=class_id,academic_year_id=academic_year_id,semester_id=semester_id,student_id=student['id'],isActive=True,og_code=str(request.user.og_code)).update(isActive=False)
-            for subject_id in subject_ids:
-                StudentSubjectAllocation.objects.update_or_create(
-                    course_id=course_id,
-                    class_id=class_id,
-                    academic_year_id=academic_year_id,
-                    semester_id=semester_id,
-                    student_id=student['id'],
-                    subject_id=subject_id,
-                    defaults={"isActive": True},og_code=str(request.user.og_code),
-                )
+        og_code = str(request.user.og_code)
+        with transaction.atomic():
+            students = Candidate.objects.select_for_update().filter(
+                id__in=student_ids, isActive=True, og_code=og_code,
+            ).order_by('id')
+            student_data = CandidateSerializer(students, many=True).data
+            for student in student_data:
+                scope = {
+                    'course_id': course_id, 'class_id': class_id, 'academic_year_id': academic_year_id,
+                    'semester_id': semester_id, 'student_id': student['id'], 'og_code': og_code,
+                }
+                StudentSubjectAllocation.objects.filter(**scope, isActive=True).update(isActive=False)
+                for subject_id in subject_ids:
+                    assignments = StudentSubjectAllocation.objects.filter(**scope, subject_id=subject_id).order_by('id')
+                    assignment_id = assignments.values_list('id', flat=True).first()
+                    if assignment_id is None:
+                        StudentSubjectAllocation.objects.create(**scope, subject_id=subject_id)
+                    else:
+                        assignments.filter(id=assignment_id).update(isActive=True)
 
 
         response_={
                     "n": 1,
                     "msg": 'Subjects allocated successfully',
-                    "data":serializer.data
+                    "data":student_data
                     }
         if encryped_header == "1" :
             data_to_serialize = convert_decimals_to_float(response_)
@@ -1925,6 +1960,52 @@ class AllocateSubjectToStudent(GenericAPIView):
             return Response(encdata,status=200)
         else:
             return Response(response_,status=200)
+
+class RemoveStudentSubjectInputSerializer(serializers.Serializer):
+    student_id = serializers.UUIDField()
+    subject_id = serializers.IntegerField(min_value=1)
+    course_id = serializers.IntegerField(min_value=1)
+    class_id = serializers.IntegerField(min_value=1)
+    academic_year_id = serializers.IntegerField(min_value=1)
+    semester_id = serializers.IntegerField(min_value=1)
+
+
+class RemoveSubjectFromStudent(GenericAPIView):
+    authentication_classes = [UserAdminJWTAuthentication]
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def post(self, request):
+        request_data, error_response = handle_request_body(request)
+        if error_response:
+            return error_response
+
+        input_serializer = RemoveStudentSubjectInputSerializer(data=request_data)
+        if not input_serializer.is_valid():
+            field, messages = next(iter(input_serializer.errors.items()))
+            return self._respond(request, 0, f'{field}: {messages[0]}')
+
+        scope = input_serializer.validated_data.copy()
+        scope['student_id'] = str(scope['student_id'])
+        scope['og_code'] = str(request.user.og_code)
+        with transaction.atomic():
+            # Use the same student lock as the allocation save.
+            student = Candidate.objects.select_for_update().filter(
+                id=scope['student_id'], og_code=scope['og_code'], isActive=True,
+            ).first()
+            if student is None:
+                return self._respond(request, 0, 'Student not found')
+
+            removed = StudentSubjectAllocation.objects.filter(**scope, isActive=True).update(isActive=False)
+
+        message = 'Subject removed from student' if removed else 'Subject was already unassigned'
+        return self._respond(request, 1, message)
+
+    def _respond(self, request, status, message):
+        response = {'n': status, 'msg': message, 'data': []}
+        if request.headers.get('encrypted') == '1':
+            return Response(encrypt_data(json.dumps(response)))
+        return Response(response)
+
 
 class BulkUploadLessonPlan(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
@@ -2343,7 +2424,9 @@ class LessonPlanFilterList(GenericAPIView):
         if error_response:
             return error_response
 
-        lesson_plan_objs = LessonPlan.objects.filter(isActive=True,og_code=str(request.user.og_code)).order_by("-createdAt")
+        og_code = str(request.user.og_code)
+        ordering = ('createdAt', 'id') if request_data.get('sort') == 'oldest' else ('-createdAt', '-id')
+        lesson_plan_objs = LessonPlan.objects.filter(isActive=True, og_code=og_code).order_by(*ordering)
 
         academic_year_id = request_data.get("academic_year_id")
         course_id = request_data.get("course_id")
@@ -2351,6 +2434,14 @@ class LessonPlanFilterList(GenericAPIView):
         subject_id = request_data.get("subject_id")
         status = request_data.get("status")
         search = request_data.get("search")
+        teaching_method = str(request_data.get('teaching_method') or '').strip()
+        try:
+            date_from = date.fromisoformat(request_data['date_from']) if request_data.get('date_from') else None
+            date_to = date.fromisoformat(request_data['date_to']) if request_data.get('date_to') else None
+        except (TypeError, ValueError):
+            return self._filter_error(encryped_header, 'Enter valid dates for the lesson plan filters')
+        if date_from and date_to and date_from > date_to:
+            return self._filter_error(encryped_header, 'Date From must be on or before Date To')
 
         if academic_year_id not in (None, ""):
             lesson_plan_objs = lesson_plan_objs.filter(academic_year_id=academic_year_id)
@@ -2367,7 +2458,18 @@ class LessonPlanFilterList(GenericAPIView):
                   Q(title__icontains=search)
                 | Q(teaching_methodology__icontains=search)
                 | Q(objectives__icontains=search)
+                | Q(subject_id__in=Subject.objects.filter(og_code=og_code, subject_name__icontains=search).values('id'))
             )
+
+        if teaching_method or date_from or date_to:
+            units = LessonPlanUnit.objects.filter(isActive=True, og_code=og_code)
+            if date_from:
+                units = units.annotate(filter_end=Coalesce('planned_end_date', 'planned_start_date')).filter(filter_end__gte=date_from)
+            if date_to:
+                units = units.annotate(filter_start=Coalesce('planned_start_date', 'planned_end_date')).filter(filter_start__lte=date_to)
+            if teaching_method:
+                units = units.filter(teaching_method__icontains=teaching_method)
+            lesson_plan_objs = lesson_plan_objs.filter(pk__in=units.order_by().values('lesson_plan_id'))
 
         page = self.paginate_queryset(lesson_plan_objs)
         data = self._serialize_lesson_plans(page)
@@ -2380,6 +2482,12 @@ class LessonPlanFilterList(GenericAPIView):
             encdata = encrypt_data(json.dumps(data_to_serialize))
             return Response(encdata, status=200)
         return Response(response_, status=200)
+
+    def _filter_error(self, encrypted, message):
+        response = {'n': 0, 'msg': message, 'data': [], 'count': 0}
+        if encrypted == '1':
+            return Response(encrypt_data(json.dumps(response)), status=400)
+        return Response(response, status=400)
 
     def _serialize_lesson_plans(self, lesson_plan_objs):
         lesson_plan_objs = list(lesson_plan_objs)
@@ -2397,6 +2505,9 @@ class LessonPlanFilterList(GenericAPIView):
             obj.subject_id for obj in lesson_plan_objs if obj.subject_id
         }
         lesson_plan_ids = [obj.id for obj in lesson_plan_objs]
+        class_map = dict(ClassGroup.objects.filter(
+            pk__in={obj.class_id for obj in lesson_plan_objs if obj.class_id},
+        ).values_list('id', 'class_name'))
 
         academic_year_map = {
             obj.id: obj.academic_year_name
@@ -2423,15 +2534,29 @@ class LessonPlanFilterList(GenericAPIView):
             "lesson_plan_id",
             "planned_lectures",
             "completed_lectures",
+            "planned_start_date",
+            "planned_end_date",
+            "teaching_method",
         ):
             summary = unit_map.setdefault(unit["lesson_plan_id"], {
                 "unit_count": 0,
                 "planned_lectures": 0,
                 "completed_lectures": 0,
+                "start_date": None,
+                "end_date": None,
+                "teaching_methods": set(),
             })
             summary["unit_count"] += 1
             summary["planned_lectures"] += unit["planned_lectures"] or 0
             summary["completed_lectures"] += float(unit["completed_lectures"] or 0)
+            start = unit['planned_start_date'] or unit['planned_end_date']
+            end = unit['planned_end_date'] or unit['planned_start_date']
+            if start and (summary['start_date'] is None or start < summary['start_date']):
+                summary['start_date'] = start
+            if end and (summary['end_date'] is None or end > summary['end_date']):
+                summary['end_date'] = end
+            if unit['teaching_method']:
+                summary['teaching_methods'].add(unit['teaching_method'])
 
         data = []
         for obj in lesson_plan_objs:
@@ -2463,13 +2588,16 @@ class LessonPlanFilterList(GenericAPIView):
                 "academic_year_name": academic_year_map.get(obj.academic_year_id, ""),
                 "course_id": obj.course_id,
                 "course_name": course_map.get(obj.course_id, ""),
-                "class_name":class_name,
+                "class_name": class_map.get(obj.class_id, class_name),
                 "semester_id": obj.semester_id,
                 "semester_name": semester_map.get(obj.semester_id, ""),
                 "subject_id": obj.subject_id,
                 "subject_name": subject_map.get(obj.subject_id, ""),
                 "title": obj.title,
                 "teaching_methodology": obj.teaching_methodology,
+                "teaching_methods": sorted(summary.get('teaching_methods', ())),
+                "planned_start_date": summary['start_date'].isoformat() if summary.get('start_date') else None,
+                "planned_end_date": summary['end_date'].isoformat() if summary.get('end_date') else None,
                 "prepared_by": obj.prepared_by,
                 "approved_by": obj.approved_by,
                 "objectives": obj.objectives,
@@ -2687,24 +2815,52 @@ class GetDepartmentStaffList(GenericAPIView):
         if 'encrypted' in request.headers.keys():
             encryped_header = request.headers.get('encrypted')
         og_code = str(request.user.og_code)
+        
+        request_data, error_response = handle_request_body(request)
+        if error_response:
+            return error_response
+
+        
         if request.user.role==3:
             facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type=5,college_id=str(request.user.id)).order_by('-id')
         else:
             facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type=5).order_by('-id')
         
-        faculty_sub_role = getattr(self, "faculty_sub_role", None) or request.POST.get("faculty_sub_role")
+        faculty_sub_role = getattr(self, "faculty_sub_role", None) or request_data.get("faculty_sub_role")
         if faculty_sub_role is not None and faculty_sub_role != "":
             facultyobj = facultyobj.filter(faculty_sub_role=str(faculty_sub_role).upper())
 
-
-        department_id = getattr(self, "department_id", None) or request.POST.get("department_id")
+        print("request.POST",request.data)
+        department_id =  request_data.get("department_id")
         if department_id is not None and department_id != "":
-            facultyobj = facultyobj.filter(department_id=str(department_id).upper())
+            facultyobj = facultyobj.filter(department_id=department_id)
             print("department_id",department_id,facultyobj)
 
 
 
+        academic_year_id = request_data.get("academic_year_id")
+        allocation_count = Value(0, output_field=IntegerField())
+        if academic_year_id not in (None, ""):
+            counts = FacultyCourseAllocation.objects.filter(
+                faculty_id=Cast(OuterRef("id"), CharField()), academic_year_id=academic_year_id,
+                isActive=True, og_code=og_code,
+            ).order_by().values("faculty_id").annotate(total=Count("subject_id", distinct=True))
+            allocation_count = Coalesce(Subquery(counts.values("total")[:1]), 0)
+
+        facultyobj = facultyobj.annotate(allocation_count=allocation_count)
+        search = (request_data.get("search") or "").strip()
+        if search:
+            facultyobj = facultyobj.annotate(full_name=Concat("first_name", Value(" "), "last_name")).filter(
+                Q(employee_code__icontains=search) | Q(full_name__icontains=search)
+            )
+        sort_fields = {
+            "code": ("employee_code", "-id"),
+            "name": ("first_name", "last_name", "-id"),
+            "allocated": ("allocation_count", "-id"),
+        }
+        facultyobj = facultyobj.order_by(*sort_fields.get(request_data.get("sort"), ("-id",)))
         page4 = self.paginate_queryset(facultyobj)
+        counts_by_id = {str(faculty.id): faculty.allocation_count for faculty in page4}
         facultyser = UserAdminSerializer(page4,many=True)
         for i in facultyser.data:
             country_object = Country.objects.filter(id=i['country']).first()
@@ -2712,11 +2868,7 @@ class GetDepartmentStaffList(GenericAPIView):
                 i['country_name'] = country_object.name
             else:
                 i['country_name'] = ""
-            if request.POST.get("academic_year_id") is not None and request.POST.get("academic_year_id") !='':
-                allocated_courses_count = FacultyCourseAllocation.objects.filter(academic_year_id=request.POST.get("academic_year_id"),faculty_id=str(i['id'])).order_by('subject_id').distinct('subject_id').count()
-                i['allocated_courses_count'] = allocated_courses_count
-            else:
-                i['allocated_courses_count'] = "0"
+            i['allocated_courses_count'] = counts_by_id[i['id']]
 
 
 
@@ -2737,7 +2889,8 @@ class GetDepartmentStaffList(GenericAPIView):
         response_={
                     "n": 1,
                     "msg": 'Faculty list found successfully',
-                    "data":facultyser.data                        
+                    "data":facultyser.data,
+                    "count":self.paginator.page.paginator.count,
                 }
         if encryped_header == "1" :
             data_to_serialize = convert_decimals_to_float(response_)
@@ -2746,248 +2899,124 @@ class GetDepartmentStaffList(GenericAPIView):
         else:
             return Response(response_,status=200)
         
-class AllocateSubjectsToFaculty(GenericAPIView):
+class FacultyAllocationFilters(serializers.Serializer):
+    faculty_id = serializers.UUIDField()
+    course_id = serializers.IntegerField(min_value=1)
+    academic_year_id = serializers.IntegerField(min_value=1)
+    semester_id = serializers.IntegerField(min_value=1, required=False)
+
+
+class FacultyAllocationView(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
-    def post(self, request):
-        encryped_header = ""
-        if "encrypted" in request.headers.keys():
-            encryped_header = request.headers.get("encrypted")
+    def result(self, request, success, message, data=None):
+        response = {"n": int(success), "msg": message, "data": [] if data is None else data}
+        if request.headers.get("encrypted") == "1":
+            return Response(encrypt_data(json.dumps(convert_decimals_to_float(response))))
+        return Response(response)
 
+    def post(self, request):
         request_data, error_response = handle_request_body(request)
         if error_response:
             return error_response
 
-        subject_ids = request_data.get("subject_ids")
-        if subject_ids is None or subject_ids =='':
-            response_={
-                            "n": 0,
-                            "msg": 'Please provide subjects ids',
-                            "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
+        filters = FacultyAllocationFilters(data=request_data)
+        if not filters.is_valid():
+            field, messages = next(iter(filters.errors.items()))
+            return self.result(request, False, f"{field}: {messages[0]}")
+
+        scope = filters.validated_data.copy()
+        semester_id = scope.pop("semester_id", None)
+        scope["faculty_id"] = str(scope["faculty_id"])
+        scope["og_code"] = str(request.user.og_code)
+        return self.handle_allocation(request, request_data, scope, semester_id)
+
+    def semester_subjects(self, scope, semester_id):
+        return CourseSubjects.objects.filter(
+            course_id=scope["course_id"], og_code=scope["og_code"],
+            semester_no=semester_id, isActive=True,
+        ).values_list("subject_id", flat=True)
+
+
+class AllocateSubjectsToFaculty(FacultyAllocationView):
+    def handle_allocation(self, request, request_data, scope, semester_id):
+        raw_ids = request_data.get("subject_ids")
+        if raw_ids in (None, ""):
+            return self.result(request, False, "Please provide subject IDs")
+
+        subject_ids = raw_ids if isinstance(raw_ids, list) else [raw_ids]
+        subject_ids = [subject_id for subject_id in subject_ids if subject_id not in (None, "")]
+        try:
+            subject_ids = serializers.ListField(
+                child=serializers.IntegerField(min_value=1)
+            ).run_validation(subject_ids)
+        except serializers.ValidationError:
+            return self.result(request, False, "Invalid subject IDs")
+
+        with transaction.atomic():
+            faculty = UserAdmin.objects.select_for_update().filter(
+                id=scope["faculty_id"], og_code=scope["og_code"], isActive=True,
+            ).first()
+            if faculty is None:
+                return self.result(request, False, "Faculty member not found")
+
+            allocations = FacultyCourseAllocation.objects.filter(**scope)
+            if semester_id is None:
+                allocations.filter(isActive=True).update(isActive=False)
             else:
-                return Response(response_,status=200)
+                semester_subjects = self.semester_subjects(scope, semester_id)
+                valid_ids = set(Subject.objects.filter(
+                    pk__in=semester_subjects, og_code=scope["og_code"], isActive=True,
+                ).values_list("pk", flat=True))
+                if not valid_ids.issuperset(subject_ids):
+                    return self.result(request, False, "One or more subjects are not in the selected semester")
 
+                # Legacy allocations applied wherever their subject was mapped.
+                # Keep their effect in other semesters before saving this semester.
+                legacy = allocations.filter(
+                    semester_id__isnull=True, isActive=True, subject_id__in=semester_subjects,
+                )
+                other_mappings = CourseSubjects.objects.filter(
+                    course_id=scope["course_id"], og_code=scope["og_code"], isActive=True,
+                    subject_id__in=legacy.values("subject_id"), semester_no__isnull=False,
+                ).exclude(semester_no=semester_id).order_by().values_list("subject_id", "semester_no").distinct()
+                for subject_id, other_semester_id in other_mappings:
+                    FacultyCourseAllocation.objects.update_or_create(
+                        **scope, subject_id=subject_id, semester_id=other_semester_id,
+                        defaults={"isActive": True},
+                    )
+                legacy.update(isActive=False)
+                allocations.filter(semester_id=semester_id, isActive=True).exclude(
+                    subject_id__in=subject_ids
+                ).update(isActive=False)
 
-
-
-
-            
-        faculty_id = request_data.get("faculty_id")
-        if faculty_id is None or faculty_id =='':
-            response_={
-                        "n": 0,
-                        "msg": 'facultys id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-
-            
-        course_id = request_data.get("course_id")
-        if course_id is None or course_id =='':
-            response_={
-                        "n": 0,
-                        "msg": 'course id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-        
-
-
-
-        academic_year_id = request_data.get("academic_year_id")
-        if academic_year_id is None or academic_year_id =='':
-            response_={
-                        "n": 0,
-                        "msg": 'academic year id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-
-
-
-  
-        if not isinstance(subject_ids, list):
-            subject_ids = [subject_ids]
-
-
-
-        subject_ids = [subject_id for subject_id in subject_ids if subject_id not in (None, '')]
-
-        faculty_objs=UserAdmin.objects.filter(id=faculty_id,isActive=True).first()
-        if faculty_objs is not None:
-            FacultyCourseAllocation.objects.filter(course_id=course_id,academic_year_id=academic_year_id,faculty_id=faculty_objs.id,isActive=True,og_code=str(request.user.og_code)).update(isActive=False)
-            for subject_id in subject_ids:
-                print("subject_id",subject_id)
+            for subject_id in set(subject_ids):
                 FacultyCourseAllocation.objects.update_or_create(
-                    course_id=course_id,
-                    academic_year_id=academic_year_id,
-                    faculty_id=faculty_objs.id,
-                    subject_id=subject_id,
-                    defaults={"isActive": True},
-                    og_code=str(request.user.og_code)
+                    **scope, semester_id=semester_id, subject_id=subject_id, defaults={"isActive": True},
                 )
 
+        return self.result(request, True, "Subject allocations saved successfully")
 
 
-            response_={
-                        "n": 1,
-                        "msg": 'Subjects allocated successfully',
-                        "data":[]
-                        }
-            
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
+class GetAllocatedSubjectsOfFaculty(FacultyAllocationView):
+    def handle_allocation(self, request, request_data, scope, semester_id):
+        if not UserAdmin.objects.filter(
+            id=scope["faculty_id"], og_code=scope["og_code"], isActive=True,
+        ).exists():
+            return self.result(request, False, "Faculty member not found")
 
-        else:
-            response_={
-                        "n": 0,
-                        "msg": 'faculty member not found',
-                        "data":[]
-                        }
-            
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
+        allocations = FacultyCourseAllocation.objects.filter(**scope, isActive=True)
+        if semester_id is not None:
+            allocations = allocations.filter(
+                Q(semester_id=semester_id) | Q(semester_id__isnull=True),
+                subject_id__in=self.semester_subjects(scope, semester_id),
+            )
+        subjects = Subject.objects.filter(
+            pk__in=allocations.values("subject_id"), og_code=scope["og_code"], isActive=True,
+        )
+        return self.result(request, True, "Subjects found successfully", SubjectSerializer(subjects, many=True).data)
 
-
-
-class GetAllocatedSubjectsOfFaculty(GenericAPIView):
-    authentication_classes = [UserAdminJWTAuthentication]
-    permission_classes = (permissions.IsAuthenticated,)
-
-    def post(self, request):
-        encryped_header = ""
-        if "encrypted" in request.headers.keys():
-            encryped_header = request.headers.get("encrypted")
-
-        request_data, error_response = handle_request_body(request)
-        if error_response:
-            return error_response
-
-
-
-
-
-
-            
-        faculty_id = request_data.get("faculty_id")
-        if faculty_id is None or faculty_id =='':
-            response_={
-                        "n": 0,
-                        "msg": 'facultys id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-
-            
-        course_id = request_data.get("course_id")
-        if course_id is None or course_id =='':
-            response_={
-                        "n": 0,
-                        "msg": 'course id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-        
-
-
-
-        academic_year_id = request_data.get("academic_year_id")
-        if academic_year_id is None or academic_year_id =='':
-            response_={
-                        "n": 0,
-                        "msg": 'academic year id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-
-
-
-
-
-        faculty_objs=UserAdmin.objects.filter(id=faculty_id,isActive=True).first()
-        if faculty_objs is not None:
-            subjects_ids=list(FacultyCourseAllocation.objects.filter(
-                    course_id=course_id,
-                    academic_year_id=academic_year_id,
-                    faculty_id=faculty_objs.id,
-                    isActive= True,og_code=str(request.user.og_code),
-                ).values_list('subject_id',flat=True))
-            subject_objs=Subject.objects.filter(id__in=subjects_ids,isActive=True,og_code=str(request.user.og_code))
-            subject_serializer=SubjectSerializer(subject_objs,many=True)
-
-
-
-
-            response_={
-                        "n": 1,
-                        "msg": 'Subjects found successfully',
-                        "data":subject_serializer.data
-                        }
-            
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-
-        else:
-            response_={
-                        "n": 0,
-                        "msg": 'faculty member not found',
-                        "data":[]
-                        }
-            
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
 
 class GetLessonPlanUnitsForTheDay(GenericAPIView):
     
@@ -3047,8 +3076,12 @@ class GetLessonPlanUnitsForTheDay(GenericAPIView):
             return Response(response_, status=200)
 
 
-        lesson_plan_obj=LessonPlan.objects.filter(prepared_by=str(request.user.id),academic_year_id=academic_year_id,course_id=course_id,semester_id=semester_id,subject_id=subject_id,isActive=True,og_code=str(request.user.og_code),)
-        if lesson_plan_obj.count() == 0:
+        og_code = str(request.user.og_code)
+        lesson_plan_obj = LessonPlan.objects.filter(
+            prepared_by=str(request.user.id), academic_year_id=academic_year_id, course_id=course_id,
+            class_id=class_id, semester_id=semester_id, subject_id=subject_id, isActive=True, og_code=og_code,
+        )
+        if not lesson_plan_obj.exists():
             response_ = {"n": 0, "msg": 'Lesson Plan not found', "data": []}
             if encrypted_header == "1":
                 data_to_serialize = convert_decimals_to_float(response_)
@@ -3061,10 +3094,10 @@ class GetLessonPlanUnitsForTheDay(GenericAPIView):
 
         units_objs = (
             LessonPlanUnit.objects.filter(
+                Q(planned_start_date__isnull=True) | Q(planned_start_date__lte=date),
                 lesson_plan_id__in=lesson_plan_obj.values_list('id', flat=True),
                 isActive=True,
                 og_code=str(request.user.og_code),
-                planned_start_date__lte=date,
             )
             .annotate(
                 status_order=Case(
@@ -3086,7 +3119,14 @@ class GetLessonPlanUnitsForTheDay(GenericAPIView):
 
 
 
-        serializer = LessonPlanUnitSerializer(units_objs,many=True)
+        unit_data = LessonPlanUnitSerializer(units_objs, many=True).data
+        conducted_counts = {
+            row['lesson_plan_unit_id']: row['conducted']
+            for row in LessonPlanExecution.objects.filter(
+                lesson_plan_unit_id__in=[unit['id'] for unit in unit_data],
+                lecture_entry_id__isnull=False, isActive=True, og_code=og_code,
+            ).order_by().values('lesson_plan_unit_id').annotate(conducted=Count('lecture_entry_id', distinct=True))
+        }
         
         lesson_query = LessonPlan.objects.filter(isActive=True,og_code=str(request.user.og_code))
         academic_year_query = AcademicYear.objects.filter(isActive=True,og_code=str(request.user.og_code))
@@ -3095,7 +3135,8 @@ class GetLessonPlanUnitsForTheDay(GenericAPIView):
         semester_query = Semester.objects.filter(isActive=True,)
         subject_query = Subject.objects.filter(isActive=True,og_code=str(request.user.og_code))
         
-        for i in serializer.data:
+        for i in unit_data:
+            i['conducted_lectures'] = conducted_counts.get(i['id'], 0)
             lesson_obj=lesson_query.filter(id=i['lesson_plan_id']).first()
             if lesson_obj is not None:
                 i['academic_year_id']=lesson_obj.academic_year_id
@@ -3164,7 +3205,7 @@ class GetLessonPlanUnitsForTheDay(GenericAPIView):
         response_={
                     "n": 1,
                     "msg": 'Faculty Lesson plan units list found successfully',
-                    "data":serializer.data                        
+                    "data": unit_data,
                 }
         if encrypted_header == "1" :
             data_to_serialize = convert_decimals_to_float(response_)

@@ -54,10 +54,7 @@ class UserAdminJWTAuthentication(BaseAuthentication):
 
 
             useradmin = UserAdmin.objects.get(id=user_id)
-            # if source == "web":
-            #     useradminTok = UserAdminToken.objects.filter(
-            #         authToken=token, user_id=useradmin.id, isActive=True).first()
-            # else:
+
             useradminTok = UserAdminToken.objects.filter(
                 authToken=token, user_id=useradmin.id, isActive=True).first()
             if useradminTok is None:
