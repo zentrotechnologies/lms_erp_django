@@ -68,12 +68,14 @@ class Course(TrackingModel):
 
 class CourseSubjects(TrackingModel):
     course_id = models.BigIntegerField(null=True, blank=True, db_index=True)
+    class_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     semester_no = models.BigIntegerField(null=True, blank=True, db_index=True)
     subject_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
 class CourseClass(TrackingModel):
     course_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     class_id = models.BigIntegerField(null=True, blank=True, db_index=True)
+    max_enrollment = models.PositiveIntegerField(null=True, blank=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
 
 
@@ -202,6 +204,7 @@ class FacultyCourseAllocation(TrackingModel):
     faculty_id = models.CharField(max_length=255, db_index=True)
     course_id = models.BigIntegerField(db_index=True)
     semester_id = models.BigIntegerField(null=True, blank=True, db_index=True)
+    class_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     subject_id = models.BigIntegerField(db_index=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
 

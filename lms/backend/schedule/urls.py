@@ -1,3 +1,5 @@
+from .staff_reports import StaffLectureReport
+from .batch_workspace import PracticalBatches
 from django.contrib import admin
 from django.urls import path,include
 from .import views as v
@@ -23,6 +25,8 @@ urlpatterns = [
     path('template-delete',v.TemplateDelete.as_view(),name='template-delete'),
     path('template-details',v.TemplateDetails.as_view(),name='template-details'),
     path('add-template',v.AddTemplate.as_view(),name='add-template'),
+    path('staff-lecture-report', StaffLectureReport.as_view()),
+    path('practical-batches', PracticalBatches.as_view()),
     path('template-validity', v.TemplateValidity.as_view(), name='template-validity'),
 
 

@@ -37,9 +37,25 @@ from tablib.exceptions import UnsupportedFormat
 # Create your views here.
 from datetime import date, datetime
 
+def course_class_limits(class_list):
+    if not isinstance(class_list, list):
+        raise serializers.ValidationError("Class list must be an array")
+    id_field = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
+    capacity_field = serializers.IntegerField(min_value=1, max_value=2**31 - 1, allow_null=True)
+    limits = {}
+    for row in class_list:
+        if not isinstance(row, dict):
+            raise serializers.ValidationError("Select a valid class")
+        class_id = id_field.run_validation(row.get("class_id"))
+        if class_id not in limits or "max_enrollment" in row:
+            limits[class_id] = capacity_field.run_validation(row.get("max_enrollment"))
+    return limits
+
+
 class AddCourse(GenericAPIView):
     authentication_classes=[UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
+    @transaction.atomic
     def post(self,request):
 
         encryped_header = ""
@@ -82,6 +98,13 @@ class AddCourse(GenericAPIView):
             classlist = request_data.get('class_list')
         else:
             classlist = []
+        try:
+            limits = course_class_limits(classlist)
+        except serializers.ValidationError:
+            response = {"n": 0, "msg": "Enter a valid class and a positive enrollment limit, or leave the limit empty", "data": []}
+            if encryped_header == "1":
+                return Response(encrypt_data(json.dumps(response)))
+            return Response(response)
         print("request_data",request_data)
         data['og_code'] = str(request.user.og_code)
         data['createdBy'] = str(request.user.id)
@@ -126,9 +149,9 @@ class AddCourse(GenericAPIView):
             if subjectslist != []:
                 for m in subjectslist:
                     if m['subject_id'] != '':
-                        subjectexist = CourseSubjects.objects.filter(course_id=courseid,subject_id=m['subject_id'],isActive=True,semester_no=m['semester_no'],og_code=str(request.user.og_code)).first()
+                        subjectexist = CourseSubjects.objects.filter(course_id=courseid,subject_id=m['subject_id'], isActive=True, semester_no=m['semester_no'], class_id=m.get('class_id'), og_code=str(request.user.og_code)).first()
                         if subjectexist is None:
-                            CourseSubjects.objects.create(course_id=courseid,subject_id=m['subject_id'],semester_no=m['semester_no'],og_code=str(request.user.og_code))
+                            CourseSubjects.objects.create(course_id=courseid,subject_id=m['subject_id'], semester_no=m['semester_no'], class_id=m.get('class_id'), og_code=str(request.user.og_code))
 
 
             if classlist !=[]:
@@ -136,7 +159,8 @@ class AddCourse(GenericAPIView):
                     if c['class_id'] != '':
                         classexist = CourseClass.objects.filter(course_id=courseid,class_id=c['class_id'],isActive=True,og_code=str(request.user.og_code)).first()
                         if classexist is None:
-                            CourseClass.objects.create(course_id=courseid,class_id=c['class_id'],og_code=str(request.user.og_code))
+                            CourseClass.objects.create(course_id=courseid, class_id=c['class_id'], og_code=str(request.user.og_code),
+                                                           max_enrollment=limits[int(c['class_id'])])
 
 
             response_={
@@ -428,6 +452,7 @@ class ActivateCourse(GenericAPIView):
 class UpdateCourse(GenericAPIView):
     authentication_classes=[UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
+    @transaction.atomic
     def post(self,request):
 
         encryped_header = ""
@@ -468,6 +493,13 @@ class UpdateCourse(GenericAPIView):
             classlist = request_data.get('class_list')
         else:
             classlist = []
+        try:
+            limits = course_class_limits(classlist)
+        except serializers.ValidationError:
+            response = {"n": 0, "msg": "Enter a valid class and a positive enrollment limit, or leave the limit empty", "data": []}
+            if encryped_header == "1":
+                return Response(encrypt_data(json.dumps(response)))
+            return Response(response)
 
         data['category_id'] = request_data.get('category_id')
         data['sub_category_id'] = request_data.get('sub_category_id')
@@ -489,7 +521,7 @@ class UpdateCourse(GenericAPIView):
         data['semester_count'] = semister_count
         data['semester_per_year'] = 2
 
-        courseobj = Course.objects.filter(id=courseid,isActive=True,og_code=str(request.user.og_code),).first()
+        courseobj = Course.objects.select_for_update().filter(id=courseid,isActive=True,og_code=str(request.user.og_code),).first()
         if courseobj is not None:
             coursecode_object = Course.objects.filter(isActive=True,course_code=data['course_code'],og_code=str(request.user.og_code)).exclude(id=int(courseid)).order_by('id')
             if coursecode_object.exists():
@@ -513,9 +545,9 @@ class UpdateCourse(GenericAPIView):
                 if subjectslist != []:
                     for m in subjectslist:
                         if m['subject_id'] != '':
-                            subjectexist = CourseSubjects.objects.filter(course_id=courseid,subject_id=m['subject_id'],semester_no=m['semester_no']).first()
+                            subjectexist = CourseSubjects.objects.filter(course_id=courseid,subject_id=m['subject_id'], semester_no=m['semester_no'], class_id=m.get('class_id'), og_code=str(request.user.og_code)).first()
                             if subjectexist is None:
-                                CourseSubjects.objects.create(course_id=courseid,subject_id=m['subject_id'],semester_no=m['semester_no'],og_code=str(request.user.og_code))
+                                CourseSubjects.objects.create(course_id=courseid,subject_id=m['subject_id'], semester_no=m['semester_no'], class_id=m.get('class_id'), og_code=str(request.user.og_code))
                             else:
                                 subjectexist.isActive=True
                                 subjectexist.save()
@@ -528,10 +560,13 @@ class UpdateCourse(GenericAPIView):
                             classexist = CourseClass.objects.filter(course_id=courseid,class_id=c['class_id'],og_code=str(request.user.og_code)).first()
                             if classexist is None:
                                 print("1")
-                                CourseClass.objects.create(course_id=courseid,class_id=c['class_id'],og_code=str(request.user.og_code))
+                                CourseClass.objects.create(course_id=courseid, class_id=c['class_id'], og_code=str(request.user.og_code),
+                                                           max_enrollment=limits[int(c['class_id'])])
                             else:
                                 print("2",classexist)
 
+                                if "max_enrollment" in c:
+                                    classexist.max_enrollment = limits[int(c["class_id"])]
                                 classexist.isActive=True
                                 classexist.save()
 
@@ -665,6 +700,9 @@ class getCoursedetails(GenericAPIView):
             if courseobj is not None:
                 serializer = CourseSerializer(courseobj)
                 serializer_data = serializer.data
+                serializer_data['subject_mappings'] = list(CourseSubjects.objects.filter(
+                    course_id=courseid, isActive=True, og_code=request.user.og_code,
+                ).order_by().values('subject_id', 'semester_no', 'class_id').distinct())
 
                 subject_ids = list(CourseSubjects.objects.filter(course_id=courseid,isActive=True,og_code=str(request.user.og_code)).values_list('subject_id',flat=True))
                 subject_obj=Subject.objects.filter(id__in=subject_ids,isActive=True,og_code=str(request.user.og_code))
@@ -679,14 +717,15 @@ class getCoursedetails(GenericAPIView):
                     })
 
 
-                class_ids = list(CourseClass.objects.filter(course_id=courseid,isActive=True,og_code=str(request.user.og_code)).values_list('class_id',flat=True))
+                limits = dict(CourseClass.objects.filter(course_id=courseid, isActive=True, og_code=str(request.user.og_code)).values_list('class_id', 'max_enrollment'))
+                class_ids = list(limits)
                 print("class_ids",class_ids,courseid)
                 class_obj=ClassGroup.objects.filter(id__in=class_ids,isActive=True,og_code=str(request.user.og_code))
                 if class_obj.exists():
                     classser = ClassGroupSerializer(class_obj,many=True)
                     print("classser.data",classser.data)
                     serializer_data.update({
-                        'classs_list':classser.data
+                        'classs_list': [{**row, 'max_enrollment': limits[row['id']]} for row in classser.data]
                     })
                 else:
                     serializer_data.update({
@@ -1304,10 +1343,10 @@ class LectureStudyMaterialContext(GenericAPIView):
         return Response(payload)
 
     def owned_lecture(self, request, lecture_id):
-        return LectureEntry.objects.filter(
-            pk=lecture_id, faculty_id=str(request.user.id), og_code=str(request.user.og_code),
-            isActive=True,
-        ).first()
+        lectures = LectureEntry.objects.filter(pk=lecture_id, og_code=str(request.user.og_code), isActive=True)
+        if not is_portal_admin(request.user):
+            lectures = lectures.filter(faculty_id=str(request.user.id))
+        return lectures.first()
 
     def execution_units(self, lecture):
         executions = LessonPlanExecution.objects.filter(
@@ -1406,11 +1445,12 @@ class UploadStudyMaterial(LectureStudyMaterialContext):
         if plan is None:
             return self.response(request, 0, "Select a lesson plan unit from this lecture")
 
+        actor = str(request.user.id)
         stored_files = []
         try:
             with transaction.atomic():
                 material = StudyMaterial.objects.create(
-                    og_code=lecture.og_code, faculty_id=lecture.faculty_id, createdBy=lecture.faculty_id,
+                    og_code=lecture.og_code, faculty_id=lecture.faculty_id, createdBy=actor,
                     academic_year_id=lecture.academic_year_id, class_id=lecture.class_id,
                     course_id=lecture.course_id, semester_id=lecture.semester_id, subject_id=plan.subject_id,
                     lecture_entry_id=lecture.id, lesson_plan_id=plan.id, lesson_plan_unit_id=unit.id,
@@ -1421,8 +1461,8 @@ class UploadStudyMaterial(LectureStudyMaterialContext):
                 if kind == "FILE":
                     for index, document in enumerate(values["documents"]):
                         item = StudyMaterialItem(
-                            study_material_id=material.id, uploaded_by=lecture.faculty_id,
-                            createdBy=lecture.faculty_id, material_label=document.name,
+                            study_material_id=material.id, uploaded_by=actor,
+                            createdBy=actor, material_label=document.name,
                             material_type=kind, original_file_name=document.name,
                             mime_type=(document.content_type or "")[:150], file_size_bytes=document.size,
                             display_order=index,
@@ -1432,8 +1472,8 @@ class UploadStudyMaterial(LectureStudyMaterialContext):
                         item.save()
                 else:
                     StudyMaterialItem.objects.create(
-                        study_material_id=material.id, uploaded_by=lecture.faculty_id,
-                        createdBy=lecture.faculty_id, material_label=values["title"], material_type=kind,
+                        study_material_id=material.id, uploaded_by=actor,
+                        createdBy=actor, material_label=values["title"], material_type=kind,
                         material_text=values["material_text"] if kind == "TEXT" else "",
                         material_link=values["material_link"] if kind == "LINK" else "",
                     )
@@ -1707,7 +1747,16 @@ class SubjectListByCourseAndSemester(GenericAPIView):
 
 
 
-        subject_ids=list(CourseSubjects.objects.filter(course_id=course_id,semester_no=semester_id,isActive=True,og_code=str(request.user.og_code)).values_list('subject_id',flat=True))
+        mappings = CourseSubjects.objects.filter(
+            course_id=course_id, semester_no=semester_id, isActive=True, og_code=request.user.og_code,
+        )
+        if class_id := request_data.get("class_id"):
+            try:
+                class_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1).run_validation(class_id)
+            except serializers.ValidationError:
+                return Response({"n": 0, "msg": "Select a valid class", "data": []})
+            mappings = mappings.filter(Q(class_id=class_id) | Q(class_id__isnull=True))
+        subject_ids = mappings.values_list("subject_id", flat=True)
         subjects_objs=Subject.objects.filter(id__in=subject_ids,isActive=True)
         serializer=SubjectSerializer(subjects_objs,many=True)
 
@@ -1794,11 +1843,15 @@ class GetFacultySubjectsByAcademicYearCourseClassSemester(GenericAPIView):
 
 
 
-        course_subject_ids=list(CourseSubjects.objects.filter(course_id=course_id,semester_no=semester_id,isActive=True,og_code=str(request.user.og_code)).values_list('subject_id',flat=True))
+        course_subject_ids = CourseSubjects.objects.filter(
+            Q(class_id=class_id) | Q(class_id__isnull=True),
+            course_id=course_id, semester_no=semester_id, isActive=True, og_code=request.user.og_code,
+        ).values_list("subject_id", flat=True)
         print("course_subject_ids",course_subject_ids)
 
         faculty_subject_ids=list(FacultyCourseAllocation.objects.filter(
             Q(semester_id=semester_id) | Q(semester_id__isnull=True),
+            Q(class_id=class_id) | Q(class_id__isnull=True),
             faculty_id=str(request.user.id), course_id=course_id, academic_year_id=academic_year_id,
             isActive=True, subject_id__in=course_subject_ids, og_code=str(request.user.og_code),
         ).values_list('subject_id', flat=True))
@@ -1824,147 +1877,81 @@ class AllocateSubjectToStudent(GenericAPIView):
     permission_classes = (permissions.IsAuthenticated,)
 
     def post(self, request):
-        encryped_header = ""
-        if "encrypted" in request.headers.keys():
-            encryped_header = request.headers.get("encrypted")
+        request_data, error = handle_request_body(request)
+        if error:
+            return error
 
-        request_data, error_response = handle_request_body(request)
-        if error_response:
-            return error_response
+        def respond(n, msg, data=None):
+            response = {"n": n, "msg": msg, "data": [] if data is None else data}
+            if request.headers.get("encrypted") == "1":
+                return Response(encrypt_data(json.dumps(convert_decimals_to_float(response))))
+            return Response(response)
 
-        subject_ids = request_data.get("subject_ids")
-        if subject_ids is None or subject_ids =='':
-            response_={
-                            "n": 0,
-                            "msg": 'Please provide subjects ids',
-                            "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
+        def input_list(key, validator):
+            values = request_data.get(key)
+            return serializers.ListField(child=validator, allow_empty=False).run_validation(
+                values if isinstance(values, list) else [values],
+            )
 
+        integer = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
+        try:
+            scope = {key: integer.run_validation(request_data.get(key)) for key in
+                     ("course_id", "class_id", "academic_year_id", "semester_id")}
+            subject_ids = set(input_list("subject_ids", integer))
+            student_ids = set(input_list("student_ids", serializers.UUIDField()))
+        except serializers.ValidationError:
+            return respond(0, "Select an academic year, course, class, semester, students, and subjects")
 
-
-
-
-            
-        student_ids = request_data.get("student_ids")
-        if student_ids is None or student_ids =='':
-            response_={
-                        "n": 0,
-                        "msg": 'students id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-
-            
-        course_id = request_data.get("course_id")
-        if course_id is None or course_id =='':
-            response_={
-                        "n": 0,
-                        "msg": 'course id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-        
-        class_id = request_data.get("class_id")
-        if class_id is None or class_id =='':
-            response_={
-                        "n": 0,
-                        "msg": 'class id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-
-
-        academic_year_id = request_data.get("academic_year_id")
-        if academic_year_id is None or academic_year_id =='':
-            response_={
-                        "n": 0,
-                        "msg": 'academic year id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-
-        semester_id = request_data.get("semester_id")
-        if semester_id is None or semester_id =='':
-            response_={
-                        "n": 0,
-                        "msg": 'semester id not found',
-                        "data":[]
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-
-  
-        if not isinstance(subject_ids, list):
-            subject_ids = [subject_ids]
-
-        if not isinstance(student_ids, list):
-            student_ids = [student_ids]
-
-        subject_ids = [subject_id for subject_id in subject_ids if subject_id not in (None, '')]
-        student_ids = [student_id for student_id in student_ids if student_id not in (None, '')]
-
-        og_code = str(request.user.og_code)
+        org = str(request.user.og_code)
+        scope["og_code"] = org
         with transaction.atomic():
-            students = Candidate.objects.select_for_update().filter(
-                id__in=student_ids, isActive=True, og_code=og_code,
-            ).order_by('id')
-            student_data = CandidateSerializer(students, many=True).data
-            for student in student_data:
-                scope = {
-                    'course_id': course_id, 'class_id': class_id, 'academic_year_id': academic_year_id,
-                    'semester_id': semester_id, 'student_id': student['id'], 'og_code': og_code,
-                }
-                StudentSubjectAllocation.objects.filter(**scope, isActive=True).update(isActive=False)
+            subjects = CourseSubjects.objects.filter(
+                Q(class_id=scope["class_id"]) | Q(class_id__isnull=True),
+                course_id=scope["course_id"], semester_no=scope["semester_id"], og_code=org, isActive=True,
+            )
+            valid_subject_ids = set(Subject.objects.filter(
+                id__in=subjects.values("subject_id"), og_code=org, isActive=True,
+            ).values_list("id", flat=True))
+            if not subject_ids.issubset(valid_subject_ids):
+                return respond(0, "One or more subjects are outside this class and semester")
+
+            students = list(Candidate.objects.select_for_update().filter(id__in=student_ids, og_code=org, isActive=True)
+                            .order_by("id"))
+            admissions = AdmissionApplication.objects.filter(
+                candidate_id__in=[str(student_id) for student_id in student_ids], academic_year_id=str(scope["academic_year_id"]),
+                course_id=str(scope["course_id"]), og_code=org, isActive=True,
+            ).order_by("-createdAt", "-id")
+            classes = {}
+            for student_id, class_id in admissions.values_list("candidate_id", "class_group_id"):
+                classes.setdefault(student_id, class_id)
+            if len(students) != len(student_ids) or any(
+                str(student.id) not in classes
+                or (classes[str(student.id)] or student.class_group_id) != str(scope["class_id"])
+                for student in students
+            ):
+                return respond(0, "One or more students are outside this class roster")
+
+            existing = StudentSubjectAllocation.objects.filter(
+                **scope, student_id__in=classes, subject_id__in=subject_ids,
+            ).order_by("id")
+            existing_by_key = {}
+            for allocation in existing:
+                existing_by_key.setdefault((allocation.student_id, allocation.subject_id), allocation)
+
+            to_add = []
+            to_enable = []
+            for student in students:
+                student_id = str(student.id)
                 for subject_id in subject_ids:
-                    assignments = StudentSubjectAllocation.objects.filter(**scope, subject_id=subject_id).order_by('id')
-                    assignment_id = assignments.values_list('id', flat=True).first()
-                    if assignment_id is None:
-                        StudentSubjectAllocation.objects.create(**scope, subject_id=subject_id)
-                    else:
-                        assignments.filter(id=assignment_id).update(isActive=True)
+                    stored = existing_by_key.get((student_id, subject_id))
+                    if stored is None:
+                        to_add.append(StudentSubjectAllocation(**scope, student_id=student_id, subject_id=subject_id))
+                    elif not stored.isActive:
+                        to_enable.append(stored.id)
+            StudentSubjectAllocation.objects.bulk_create(to_add)
+            existing.filter(id__in=to_enable).update(isActive=True)
+        return respond(1, "Subjects allocated successfully", [{"id": str(student.id)} for student in students])
 
-
-        response_={
-                    "n": 1,
-                    "msg": 'Subjects allocated successfully',
-                    "data":student_data
-                    }
-        if encryped_header == "1" :
-            data_to_serialize = convert_decimals_to_float(response_)
-            encdata = encrypt_data(json.dumps(data_to_serialize))
-            return Response(encdata,status=200)
-        else:
-            return Response(response_,status=200)
 
 class RemoveStudentSubjectInputSerializer(serializers.Serializer):
     student_id = serializers.UUIDField()
@@ -2895,7 +2882,14 @@ class GetDepartmentStaffList(GenericAPIView):
             counts = FacultyCourseAllocation.objects.filter(
                 faculty_id=Cast(OuterRef("id"), CharField()), academic_year_id=academic_year_id,
                 isActive=True, og_code=og_code,
-            ).order_by().values("faculty_id").annotate(total=Count("subject_id", distinct=True))
+            )
+            if request_data.get("course_id"):
+                counts = counts.filter(course_id=request_data["course_id"])
+            if request_data.get("class_id"):
+                counts = counts.filter(Q(class_id=request_data["class_id"]) | Q(class_id__isnull=True))
+            if request_data.get("semester_id"):
+                counts = counts.filter(Q(semester_id=request_data["semester_id"]) | Q(semester_id__isnull=True))
+            counts = counts.order_by().values("faculty_id").annotate(total=Count("subject_id", distinct=True))
             allocation_count = Coalesce(Subquery(counts.values("total")[:1]), 0)
 
         facultyobj = facultyobj.annotate(allocation_count=allocation_count)
@@ -2955,6 +2949,7 @@ class FacultyAllocationFilters(serializers.Serializer):
     course_id = serializers.IntegerField(min_value=1)
     academic_year_id = serializers.IntegerField(min_value=1)
     semester_id = serializers.IntegerField(min_value=1, required=False)
+    class_id = serializers.IntegerField(min_value=1, required=False)
 
 
 class FacultyAllocationView(GenericAPIView):
@@ -2979,19 +2974,35 @@ class FacultyAllocationView(GenericAPIView):
 
         scope = filters.validated_data.copy()
         semester_id = scope.pop("semester_id", None)
+        class_id = scope.pop("class_id", None)
         scope["faculty_id"] = str(scope["faculty_id"])
         scope["og_code"] = str(request.user.og_code)
-        return self.handle_allocation(request, request_data, scope, semester_id)
+        if class_id is not None and not AcademicYear.objects.filter(pk=scope["academic_year_id"], og_code=scope["og_code"], isActive=True).exists():
+            return self.result(request, False, "Academic year not found")
+        if class_id is not None and (semester_id is None or not self.class_matches(scope, class_id, semester_id)):
+            return self.result(request, False, "Class does not belong to the selected course and semester")
+        return self.handle_allocation(request, request_data, scope, semester_id, class_id)
 
-    def semester_subjects(self, scope, semester_id):
-        return CourseSubjects.objects.filter(
+    def class_matches(self, scope, class_id, semester_id):
+        return class_id in self.classes_for_semester(scope, semester_id)
+
+    def classes_for_semester(self, scope, semester_id):
+        linked = CourseClass.objects.filter(course_id=scope["course_id"], og_code=scope["og_code"], isActive=True)
+        groups = ClassGroup.objects.filter(pk__in=linked.values("class_id"), og_code=scope["og_code"], isActive=True)
+        return {group.id for group in groups if str(semester_id) in map(str, group.semester_ids or [])}
+
+    def semester_subjects(self, scope, semester_id, class_id=None):
+        mappings = CourseSubjects.objects.filter(
             course_id=scope["course_id"], og_code=scope["og_code"],
             semester_no=semester_id, isActive=True,
-        ).values_list("subject_id", flat=True)
+        )
+        if class_id is not None:
+            mappings = mappings.filter(Q(class_id=class_id) | Q(class_id__isnull=True))
+        return mappings.values_list("subject_id", flat=True)
 
 
 class AllocateSubjectsToFaculty(FacultyAllocationView):
-    def handle_allocation(self, request, request_data, scope, semester_id):
+    def handle_allocation(self, request, request_data, scope, semester_id, class_id):
         raw_ids = request_data.get("subject_ids")
         if raw_ids in (None, ""):
             return self.result(request, False, "Please provide subject IDs")
@@ -3006,13 +3017,32 @@ class AllocateSubjectsToFaculty(FacultyAllocationView):
             return self.result(request, False, "Invalid subject IDs")
 
         with transaction.atomic():
+            course = Course.objects.select_for_update().filter(
+                pk=scope["course_id"], og_code=scope["og_code"], isActive=True,
+            ).first()
+            if course is None:
+                return self.result(request, False, "Course not found")
+
+            other_allocations = FacultyCourseAllocation.objects.filter(
+                course_id=scope["course_id"], academic_year_id=scope["academic_year_id"],
+                og_code=scope["og_code"], isActive=True, subject_id__in=subject_ids,
+            ).exclude(faculty_id=scope["faculty_id"])
+            if semester_id is not None:
+                other_allocations = other_allocations.filter(Q(semester_id=semester_id) | Q(semester_id__isnull=True))
+            if class_id is not None:
+                other_allocations = other_allocations.filter(Q(class_id=class_id) | Q(class_id__isnull=True))
+            if other_allocations.exists():
+                return self.result(request, False, "One or more selected subjects are already allocated to another faculty member")
+
             faculty = UserAdmin.objects.select_for_update().filter(
                 id=scope["faculty_id"], og_code=scope["og_code"], isActive=True,
             ).first()
             if faculty is None:
                 return self.result(request, False, "Faculty member not found")
 
-            allocations = FacultyCourseAllocation.objects.filter(**scope)
+            allocations = FacultyCourseAllocation.objects.filter(**scope, class_id__isnull=True)
+            if class_id is not None:
+                return self.save_class_allocation(request, scope, semester_id, class_id, subject_ids)
             if semester_id is None:
                 allocations.filter(isActive=True).update(isActive=False)
             else:
@@ -3034,7 +3064,7 @@ class AllocateSubjectsToFaculty(FacultyAllocationView):
                 ).exclude(semester_no=semester_id).order_by().values_list("subject_id", "semester_no").distinct()
                 for subject_id, other_semester_id in other_mappings:
                     FacultyCourseAllocation.objects.update_or_create(
-                        **scope, subject_id=subject_id, semester_id=other_semester_id,
+                        **scope, subject_id=subject_id, semester_id=other_semester_id, class_id=None,
                         defaults={"isActive": True},
                     )
                 legacy.update(isActive=False)
@@ -3044,14 +3074,51 @@ class AllocateSubjectsToFaculty(FacultyAllocationView):
 
             for subject_id in set(subject_ids):
                 FacultyCourseAllocation.objects.update_or_create(
-                    **scope, semester_id=semester_id, subject_id=subject_id, defaults={"isActive": True},
+                    **scope, semester_id=semester_id, subject_id=subject_id, class_id=None, defaults={"isActive": True},
                 )
 
         return self.result(request, True, "Subject allocations saved successfully")
 
 
+    def save_class_allocation(self, request, scope, semester_id, class_id, subject_ids):
+        valid_ids = set(self.semester_subjects(scope, semester_id, class_id))
+        if not valid_ids.issuperset(subject_ids):
+            return self.result(request, False, "One or more subjects are not in the selected semester")
+
+        # Materialize legacy course-wide grants before changing one class.
+        allocations = FacultyCourseAllocation.objects.filter(**scope, isActive=True)
+        legacy = list(allocations.filter(
+            Q(class_id__isnull=True) | Q(semester_id__isnull=True),
+            Q(semester_id=semester_id) | Q(semester_id__isnull=True),
+            Q(class_id=class_id) | Q(class_id__isnull=True),
+            subject_id__in=valid_ids,
+        ))
+        for grant in legacy:
+            semesters = [grant.semester_id] if grant.semester_id else CourseSubjects.objects.filter(
+                course_id=scope["course_id"], og_code=scope["og_code"], isActive=True,
+                subject_id=grant.subject_id, semester_no__isnull=False,
+            ).values_list("semester_no", flat=True).distinct()
+            for candidate_semester in semesters:
+                classes = [grant.class_id] if grant.class_id else self.classes_for_semester(scope, candidate_semester)
+                for candidate_class in classes:
+                    if not self.semester_subjects(scope, candidate_semester, candidate_class).filter(subject_id=grant.subject_id).exists():
+                        continue
+                    FacultyCourseAllocation.objects.update_or_create(
+                        **scope, semester_id=candidate_semester, class_id=candidate_class,
+                        subject_id=grant.subject_id, defaults={"isActive": True},
+                    )
+        allocations.filter(pk__in=[grant.pk for grant in legacy]).update(isActive=False)
+        allocations.filter(semester_id=semester_id, class_id=class_id).exclude(subject_id__in=subject_ids).update(isActive=False)
+        for subject_id in set(subject_ids):
+            FacultyCourseAllocation.objects.update_or_create(
+                **scope, semester_id=semester_id, class_id=class_id, subject_id=subject_id,
+                defaults={"isActive": True},
+            )
+        return self.result(request, True, "Subject allocations saved successfully")
+
+
 class GetAllocatedSubjectsOfFaculty(FacultyAllocationView):
-    def handle_allocation(self, request, request_data, scope, semester_id):
+    def handle_allocation(self, request, request_data, scope, semester_id, class_id):
         if not UserAdmin.objects.filter(
             id=scope["faculty_id"], og_code=scope["og_code"], isActive=True,
         ).exists():
@@ -3061,12 +3128,47 @@ class GetAllocatedSubjectsOfFaculty(FacultyAllocationView):
         if semester_id is not None:
             allocations = allocations.filter(
                 Q(semester_id=semester_id) | Q(semester_id__isnull=True),
-                subject_id__in=self.semester_subjects(scope, semester_id),
+                subject_id__in=self.semester_subjects(scope, semester_id, class_id),
             )
+        if class_id is not None:
+            allocations = allocations.filter(Q(class_id=class_id) | Q(class_id__isnull=True))
         subjects = Subject.objects.filter(
             pk__in=allocations.values("subject_id"), og_code=scope["og_code"], isActive=True,
         )
         return self.result(request, True, "Subjects found successfully", SubjectSerializer(subjects, many=True).data)
+
+
+class FacultySubjectAllocationStatus(FacultyAllocationView):
+    def post(self, request):
+        data, error_response = handle_request_body(request)
+        if error_response:
+            return error_response
+        if not is_portal_admin(request.user) and getattr(request.user, "role", None) != 5:
+            return self.result(request, False, "Staff access required")
+        fields = FacultyAllocationFilters(data={**data, "faculty_id": request.user.id})
+        if not fields.is_valid() or not all(fields.validated_data.get(key) for key in ("class_id", "semester_id")):
+            return self.result(request, False, "Select academic year, course, class, and semester")
+        scope = fields.validated_data
+        class_id = scope["class_id"]
+        semester_id = scope["semester_id"]
+        scope["og_code"] = str(request.user.og_code)
+        if not self.class_matches(scope, class_id, semester_id):
+            return self.result(request, False, "Class does not belong to the selected course and semester")
+        allocations = FacultyCourseAllocation.objects.filter(
+            Q(semester_id=semester_id) | Q(semester_id__isnull=True),
+            Q(class_id=class_id) | Q(class_id__isnull=True),
+            academic_year_id=scope["academic_year_id"], course_id=scope["course_id"],
+            og_code=scope["og_code"], isActive=True,
+        )
+        owners = {}
+        for subject_id, faculty_id in allocations.values_list("subject_id", "faculty_id"):
+            owners.setdefault(subject_id, set()).add(faculty_id)
+        subjects = Subject.objects.filter(
+            id__in=self.semester_subjects(scope, semester_id, class_id), og_code=scope["og_code"], isActive=True,
+        ).order_by("subject_name", "id")
+        rows = [{**subject, "faculty_ids": sorted(owners.get(subject["id"], []))}
+                for subject in SubjectSerializer(subjects, many=True).data]
+        return self.result(request, True, "Allocation status loaded", rows)
 
 
 class GetLessonPlanUnitsForTheDay(GenericAPIView):
@@ -3141,11 +3243,8 @@ class GetLessonPlanUnitsForTheDay(GenericAPIView):
             return Response(response_, status=200)
 
         
-        # units_objs=LessonPlanUnit.objects.filter(lesson_plan_id__in=list(lesson_plan_obj.values_list('id',flat=True)),isActive=True,og_code=str(request.user.og_code),planned_start_date__lte=date).order_by('unit_number')
-
         units_objs = (
             LessonPlanUnit.objects.filter(
-                Q(planned_start_date__isnull=True) | Q(planned_start_date__lte=date),
                 lesson_plan_id__in=lesson_plan_obj.values_list('id', flat=True),
                 isActive=True,
                 og_code=str(request.user.og_code),

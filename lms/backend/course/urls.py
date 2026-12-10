@@ -48,6 +48,7 @@ urlpatterns = [
         path('get-department-staff-list',v.GetDepartmentStaffList.as_view(),name='post'),
         path('allocate-subjects-to-faculty',v.AllocateSubjectsToFaculty.as_view(),name='post'),
         path('get-allocated-subjects-of-faculty',v.GetAllocatedSubjectsOfFaculty.as_view(),name='post'),
+        path('faculty-subject-allocation-status', v.FacultySubjectAllocationStatus.as_view()),
         path('get-lesson-plan-units-for-the-day',v.GetLessonPlanUnitsForTheDay.as_view(),name='post'),
 
 

@@ -99,13 +99,20 @@ WITH desired(name, path, parent_id, sort_order, icon) AS (
         ('Course Management', '/LMS/course-management', 2, 31, 'bi-collection'),
         ('Holiday Master', '/admin/holidays', 15, 32, 'bi-calendar-plus'),
         ('Leave Application', '/My-Links/leave-application', 12, 33, 'bi-calendar2-check'),
-        ('E-Resources', '/e-resources', 12, 34, 'bi-book')
+        ('E-Resources', '/e-resources', 12, 34, 'bi-book'),
+        ('My Staff Attendance', '/My-Links/staff-attendance', 12, 35, 'bi-clock'),
+        ('Practical Batches', '/admin/practical-batches', 2, 36, 'bi-people'),
+        ('Staff-wise Lecture Report', '/LMS/staff-lecture-report', 2, 37, 'bi-clipboard-data'),
+        ('Staff Attendance and Payroll', '/user-management/staff-attendance',
+            (SELECT parent_id FROM public.adminauth_menudetails WHERE lower(rtrim(menu_path, '/')) = '/user-management/employeelist'
+             AND "isActive" IS TRUE ORDER BY id LIMIT 1), 38, 'bi-calendar-check')
 )
 INSERT INTO public.adminauth_menudetails
     ("createdAt", "isActive", menu_name, menu_path, parent_id, sort_order, menu_icon, user_type)
 SELECT CURRENT_TIMESTAMP, TRUE, name, path, parent_id, sort_order, icon, '1'
 FROM desired
-WHERE NOT EXISTS (SELECT 1 FROM public.adminauth_menudetails AS menu WHERE menu.menu_path = desired.path);
+WHERE desired.parent_id IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM public.adminauth_menudetails AS menu WHERE menu.menu_path = desired.path);
 
 -- Review the catalog before assigning permissions. Check inactive rows and any reused routes.
 SELECT id, menu_name, menu_path, parent_id, sort_order, "isActive"

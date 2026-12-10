@@ -7,8 +7,10 @@ from rest_framework.response import Response
 from adminauth.portal import PortalView, is_portal_admin
 from candidate.models import Candidate
 from helpers.validations import CustomPagination
+from master.models import AcademicYear, ClassGroup, Semester
 
-from .models import StudyMaterial, StudyMaterialItem, StudentSubjectAllocation, Subject
+
+from .models import StudyMaterial, StudyMaterialItem, StudentSubjectAllocation, Subject, Course
 
 
 def visible_materials(user):
@@ -29,12 +31,41 @@ def visible_materials(user):
     )
 
 
+MATERIAL_SCOPE = {
+    "academic_year_id": (AcademicYear, "academic_year_name"),
+    "course_id": (Course, "course_name"),
+    "class_id": (ClassGroup, "class_name"),
+    "semester_id": (Semester, "semester_name"),
+    "subject_id": (Subject, "subject_name"),
+}
+
+
 class StudyMaterialLibrary(PortalView):
     def get(self, request):
         materials = visible_materials(request.user).order_by("-createdAt", "-id")
+        options = {}
+        if request.query_params.get("options") == "1":
+            for key, (model, label_field) in MATERIAL_SCOPE.items():
+                choices = model.objects.filter(pk__in=materials.order_by().values(key)).order_by(label_field, "pk")
+                fields = ("id", label_field, "subject_code") if model is Subject else ("id", label_field, "division") if model is ClassGroup else ("id", label_field)
+                options[key] = [
+                    {"id": row[0], "label": " · ".join(str(value) for value in (row[2], row[1]) if value)
+                     if model is Subject else " ".join(str(value) for value in row[1:] if value)}
+                    for row in choices.values_list(*fields)
+                ]
+
+        integer = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
+        for key in (*MATERIAL_SCOPE, "lecture_entry_id"):
+            if value := request.query_params.get(key):
+                materials = materials.filter(**{key: integer.run_validation(value)})
+        if material_type := request.query_params.get("material_type"):
+            material_type = serializers.ChoiceField(("FILE", "LINK", "TEXT")).run_validation(material_type)
+            materials = materials.filter(Exists(StudyMaterialItem.objects.filter(
+                study_material_id=OuterRef("pk"), material_type=material_type, isActive=True,
+            )))
         search = request.query_params.get("search", "").strip()[:150]
         if search:
-            subjects = Subject.objects.filter(og_code=request.user.og_code, subject_name__icontains=search)
+            subjects = Subject.objects.filter(Q(subject_name__icontains=search) | Q(subject_code__icontains=search), og_code=request.user.og_code)
             materials = materials.filter(
                 Q(title__icontains=search) | Q(description__icontains=search) | Q(subject_id__in=subjects.values("id"))
             )
@@ -61,7 +92,7 @@ class StudyMaterialLibrary(PortalView):
             "published": material.is_published, "visibility": material.visibility,
             "items": items_by_material.get(material.id, []),
         } for material in page]
-        return Response(paginator.get_paginated_response(result))
+        return Response({**paginator.get_paginated_response(result), "options": options})
 
 
 class DownloadStudyMaterial(PortalView):

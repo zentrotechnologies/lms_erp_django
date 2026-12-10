@@ -2,7 +2,9 @@ from django.shortcuts import render
 from rest_framework.response import Response
 from rest_framework.generics import GenericAPIView
 from .models import *
-from .portal import ADMIN_ROLES, is_teaching_staff, person_name
+from .portal import ADMIN_ROLES, is_portal_admin, is_teaching_staff, person_name
+from attendance.models import FacultySalaryRate
+from attendance.staff_workspace import monthly_salary_field, save_salary_rate, staff_today
 from .navigation import available_designations, can_manage_menu_permissions, granted_menu_items
 from rest_framework.exceptions import ParseError
 from .serializers import *
@@ -20,7 +22,7 @@ import re
 from usermanagement.models import *
 from usermanagement.serializers import *
 from course.models import *
-from django.db.models import Q
+from django.db.models import OuterRef, Q, Subquery
 from candidate.models import *
 from candidate.serializers import *
 from django.db import transaction
@@ -1075,6 +1077,25 @@ class SearchCountry(GenericAPIView):
 # ==============================================================================================================
 # Faculty
 # ==============================================================================================================
+def employee_salary_input(request, request_data, encrypted_header):
+    amount = request_data.get("monthly_salary")
+    if amount in (None, ""):
+        return None, None
+
+    if not is_portal_admin(request.user):
+        message = "Administrator access is required to set monthly salary."
+    else:
+        try:
+            return monthly_salary_field().run_validation(amount), None
+        except serializers.ValidationError as error:
+            message = f"Monthly salary: {error.detail[0]}"
+
+    response = {"n": 0, "msg": message, "data": []}
+    if encrypted_header == "1":
+        return None, Response(encrypt_data(json.dumps(response)))
+    return None, Response(response)
+
+
 class AddFaculty(GenericAPIView):
     authentication_classes=[UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
@@ -1087,6 +1108,9 @@ class AddFaculty(GenericAPIView):
         request_data, error_response = handle_request_body(request)
         if error_response:
             return error_response
+        salary, salary_error = employee_salary_input(request, request_data, encryped_header)
+        if salary_error is not None:
+            return salary_error
         
         data={}
         data['first_name'] = request_data.get("first_name")
@@ -1154,7 +1178,10 @@ class AddFaculty(GenericAPIView):
 
         serializer = UserAdminSerializer(data=data)
         if serializer.is_valid():
-            serializer.save()
+            with transaction.atomic():
+                employee = serializer.save()
+                if salary is not None:
+                    save_salary_rate(employee, staff_today().replace(day=1), salary, request.user)
 
             response_={
                         "n": 1,
@@ -1201,8 +1228,20 @@ class FacultyList(GenericAPIView):
             facultyobj = facultyobj.filter(faculty_sub_role=str(faculty_sub_role).upper())
 
         
+        include_salary = request.query_params.get("include_salary") == "1" and is_portal_admin(request.user)
+        if include_salary:
+            current_rate = FacultySalaryRate.objects.filter(
+                faculty_id=OuterRef("pk"), og_code=og_code, isActive=True,
+                effective_month__lte=staff_today().replace(day=1),
+            ).order_by("-effective_month").values("monthly_amount")[:1]
+            facultyobj = facultyobj.annotate(current_monthly_salary=Subquery(current_rate))
+
         facultyser = UserAdminSerializer(facultyobj,many=True)
         faculty_data = facultyser.data
+        if include_salary:
+            for employee, record in zip(facultyobj, faculty_data):
+                salary = employee.current_monthly_salary
+                record["monthly_salary"] = str(salary) if salary is not None else None
         for field, model in (("country", Country), ("state", State), ("city", Cities)):
             location_ids = {employee[field] for employee in faculty_data if employee[field] is not None}
             names = dict(model.objects.filter(pk__in=location_ids).values_list("pk", "name"))
@@ -1303,6 +1342,9 @@ class UpdateFaculty(GenericAPIView):
         request_data, error_response = handle_request_body(request)
         if error_response:
             return error_response
+        salary, salary_error = employee_salary_input(request, request_data, encryped_header)
+        if salary_error is not None:
+            return salary_error
         
         data={}
         og_code = str(request.user.og_code)
@@ -1391,7 +1433,10 @@ class UpdateFaculty(GenericAPIView):
 
                 serializer = UserAdminSerializer(facultyobj,data=data,partial=True)
                 if serializer.is_valid():
-                    serializer.save()
+                    with transaction.atomic():
+                        employee = serializer.save()
+                        if salary is not None:
+                            save_salary_rate(employee, staff_today().replace(day=1), salary, request.user)
                     response_={
                                 "n": 1,
                                 "msg": 'Faculty updated successfully',

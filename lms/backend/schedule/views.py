@@ -2600,15 +2600,39 @@ class TemplateSlotEdit(GenericAPIView):
 
         subject = str(request_data.get("subject_id", slot.subject_id) or "").strip()
         faculty = str(request_data.get("faculty_id", slot.faculty_id) or "").strip()
-        entry_for = str(request_data.get("entry_for") or slot.entry_for or "lecture").strip().lower()
         lecture_type = str(request_data.get("lecture_type") or slot.lecture_type or "THEORY").strip().upper()
+        entry_for = str(request_data.get("entry_for") or slot.entry_for or "lecture").strip().lower()
+        if "lecture_type" in request_data and "entry_for" not in request_data and lecture_type != slot.lecture_type:
+            entry_for = {"THEORY": "lecture", "LAB": "practical"}.get(lecture_type, lecture_type.lower())
         room = str(request_data.get("room_number", slot.room_number) or "").strip()
+        batch_id = request_data.get("batch_id", slot.batch_id)
+        if lecture_type in ("PRACTICAL", "LAB") and faculty:
+            try:
+                batch_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1).run_validation(batch_id)
+            except serializers.ValidationError:
+                return respond(0, "Select a practical batch.")
+            if not PracticalBatch.objects.filter(
+                pk=batch_id, og_code=org, isActive=True, academic_year_id=template.academic_year_id,
+                course_id=template.course_id, class_id=template.class_group_id, semester_id=template.semester_id,
+            ).exists():
+                return respond(0, "Select a batch from this academic year, course, class, and semester.")
+        else:
+            batch_id = None
         if len(room) > 50 or len(lecture_type) > 30 or len(entry_for) > 50:
             return respond(0, "Room and lecture labels must fit the timetable fields.")
         if subject and (not subject.isascii() or not subject.isdigit() or len(subject) > 18):
             return respond(0, "Select a valid subject.")
-        if subject and not Subject.objects.filter(pk=int(subject), og_code=org, isActive=True).exists():
-            return respond(0, "Subject not found.")
+        if subject:
+            subject_type = Subject.objects.filter(pk=int(subject), og_code=org, isActive=True).values_list("subject_type", flat=True).first()
+            if subject_type is None:
+                return respond(0, "Subject not found.")
+            allowed_types = {
+                "THEORY": {"THEORY", "THEORY_PRACTICAL"},
+                "PRACTICAL": {"PRACTICAL", "LAB", "THEORY_PRACTICAL"},
+                "LAB": {"PRACTICAL", "LAB", "THEORY_PRACTICAL"},
+            }.get(lecture_type, {lecture_type})
+            if (subject != (slot.subject_id or "") or lecture_type != slot.lecture_type) and subject_type not in allowed_types:
+                return respond(0, "Select a subject that matches the lecture type.")
         if faculty and not subject:
             return respond(0, "Select a subject before assigning faculty.")
         if faculty:
@@ -2618,6 +2642,7 @@ class TemplateSlotEdit(GenericAPIView):
                 return respond(0, "Select a valid faculty member.")
             assigned = FacultyCourseAllocation.objects.filter(
                 Q(semester_id=template.semester_id) | Q(semester_id__isnull=True),
+                Q(class_id=template.class_group_id) | Q(class_id__isnull=True),
                 faculty_id=faculty, academic_year_id=template.academic_year_id, course_id=template.course_id,
                 subject_id=int(subject), isActive=True, og_code=org,
             ).exists()
@@ -2634,13 +2659,15 @@ class TemplateSlotEdit(GenericAPIView):
             subject != (slot.subject_id or "") or faculty != (slot.faculty_id or "")
             or start_clock != optional_period_time(slot.start_time) or end_clock != optional_period_time(slot.end_time)
             or lecture_type != slot.lecture_type.upper() or entry_for != str(slot.entry_for or "lecture").lower()
+            or batch_id != slot.batch_id
         ):
-            return respond(0, "Lectures have been recorded for this slot. Use a separate timetable template for changes.")
+            return respond(0, "Lectures have been recorded for this slot, so its scheduling and batch details are locked.")
 
         slot.start_time = start_clock.strftime("%H:%M")
         slot.end_time = end_clock.strftime("%H:%M")
         slot.subject_id, slot.faculty_id = subject or None, faculty
         slot.room_number, slot.entry_for, slot.lecture_type = room, entry_for, lecture_type
+        slot.batch_id = batch_id
         slot.updatedAt = timezone.now()
         slot.updatedBy = str(request.user.id)
         slot.save()
@@ -2715,7 +2742,8 @@ class TemplateSlotDetails(GenericAPIView):
                 "faculty_id": slot_obj.faculty_id,
                 "room_number": slot_obj.room_number,
                 "entry_for": slot_obj.entry_for,
-                "lecture_type": slot_obj.lecture_type
+                "lecture_type": slot_obj.lecture_type,
+                "batch_id": slot_obj.batch_id,
             }
         }
 
@@ -3213,6 +3241,9 @@ class TemplateDetails(GenericAPIView):
             for u in UserAdmin.objects.filter(id__in=faculty_ids, isActive=True, og_code=template_obj.og_code)
         }
 
+        batch_names = dict(PracticalBatch.objects.filter(
+            id__in={slot.batch_id for slot in slot_list if slot.batch_id}, og_code=template_obj.og_code,
+        ).values_list("id", "name"))
         for slot in slot_list:
             subject_obj = subject_map.get(slot.subject_id)
             faculty_name = ""
@@ -3232,6 +3263,9 @@ class TemplateDetails(GenericAPIView):
                 "subject_name": subject_obj.subject_name if subject_obj else "",
                 "faculty_id": slot.faculty_id,
                 "faculty_name": faculty_name,
+                "room_number": slot.room_number,
+                "batch_id": slot.batch_id,
+                "batch_name": batch_names.get(slot.batch_id, ""),
                 "entry_for": slot.entry_for,
                 "lecture_type": slot.lecture_type,
             })
@@ -3490,12 +3524,12 @@ class AddTemplate(GenericAPIView):
         if start.hour * 60 + start.minute + number * duration >= 1440:
             return respond(0, "The final period must end before midnight")
 
-        scope = {**ids, "template_name": name, "og_code": org, "isActive": True}
+        scope = {**ids, "og_code": org, "isActive": True}
         if TimetableTemplate.objects.filter(**scope).exists():
-            return respond(0, "A template with this name already exists for this class and semester")
+            return respond(0, "A timetable template already exists for this academic year, course, class, and semester")
 
         actor = str(request.user.id)
-        template = TimetableTemplate.objects.create(**scope, **dates, created_by=actor, createdBy=actor)
+        template = TimetableTemplate.objects.create(**scope, **dates, template_name=name, created_by=actor, createdBy=actor)
         times = build_period_times(start.strftime("%H:%M"), duration, number)
         slots = TimetableSlot.objects.bulk_create([
             TimetableSlot(
@@ -3576,10 +3610,7 @@ class AvailableFacultyListByTimeSlotSubject(GenericAPIView):
         msg = ""
         validation_status = True
 
-        if subject_id in (None, ''):
-            msg = 'subject_id is required'
-            validation_status = False
-        elif start_time in (None, ''):
+        if start_time in (None, ''):
             msg = 'start_time is required'
             validation_status = False
         elif end_time in (None, ''):
@@ -3607,11 +3638,15 @@ class AvailableFacultyListByTimeSlotSubject(GenericAPIView):
 
 
 
-        faculty_ids=list(FacultyCourseAllocation.objects.filter(
+        allocations = FacultyCourseAllocation.objects.filter(
             Q(semester_id=semester_id) | Q(semester_id__isnull=True),
+            Q(class_id=class_group_id) | Q(class_id__isnull=True),
             academic_year_id=academic_year_id, isActive=True, og_code=str(request.user.og_code),
-            course_id=course_id, subject_id=subject_id,
-        ).values_list('faculty_id', flat=True))
+            course_id=course_id,
+        )
+        if subject_id:
+            allocations = allocations.filter(subject_id=subject_id)
+        faculty_ids = list(allocations.order_by().values_list('faculty_id', flat=True).distinct())
         candidates = UserAdmin.objects.filter(
             id__in=faculty_ids, role=5, isActive=True, deactivate=False, og_code=template_obj.og_code,
         ).order_by("first_name", "last_name")
@@ -3960,14 +3995,6 @@ class SaveNewLectureEntry(LectureEntryResponseView):
                     if item['status'] == 'COMPLETE' and unit.status != 'INCOMPLETE':
                         raise ValueError(f"Record execution for unit {unit.id} before marking it complete.")
 
-                    if (
-                        unit.planned_start_date
-                        and unit.planned_start_date > lecture_date
-                    ):
-                        raise ValueError(
-                            f"Unit {unit.id} starts after the lecture date."
-                        )
-
                     new_count = (
                         unit.completed_lectures
                         + item["lecture_count"]
@@ -4011,6 +4038,17 @@ class SaveNewLectureEntry(LectureEntryResponseView):
                     .values_list("student_id", flat=True)
                     .distinct()
                 )
+
+                if slot.batch_id and slot.lecture_type in ("PRACTICAL", "LAB"):
+                    batch = PracticalBatch.objects.filter(
+                        pk=slot.batch_id, og_code=og_code, isActive=True,
+                        academic_year_id=lecture.academic_year_id, course_id=lecture.course_id,
+                        class_id=lecture.class_id, semester_id=lecture.semester_id,
+                    ).first()
+                    if batch is None:
+                        raise ValueError("The practical batch is unavailable for this lecture.")
+                    batch_students = set(batch.student_ids)
+                    allocated_student_ids = [student_id for student_id in allocated_student_ids if student_id in batch_students]
 
                 # Convert stored strings into UUID values.
                 valid_student_ids = []
@@ -4665,6 +4703,10 @@ class ExecutedLectureEntryList(GenericAPIView):
         for execution in executions:
             executions_by_lecture[execution.lecture_entry_id].append(execution)
 
+        materials = StudyMaterial.objects.filter(
+            lecture_entry_id__in=[lecture.id for lecture in lecture_list], og_code=og_code, isActive=True,
+        ).order_by().values("lecture_entry_id").annotate(total=Count("id"))
+        material_counts = {row["lecture_entry_id"]: row["total"] for row in materials}
         result = []
 
         for lecture in lecture_list:
@@ -4716,6 +4758,7 @@ class ExecutedLectureEntryList(GenericAPIView):
                 "lecture_status": lecture.lecture_status,
                 "teaching_method": lecture.teaching_method,
                 "remarks": lecture.remarks,
+                "material_count": material_counts.get(lecture.id, 0),
                 "lesson_plan_count": len({x.lesson_plan_id for x in lecture_executions}),
                 "lesson_plan_unit_count": len({x.lesson_plan_unit_id for x in lecture_executions}),
                 "lesson_plan_units": lesson_plan_units,

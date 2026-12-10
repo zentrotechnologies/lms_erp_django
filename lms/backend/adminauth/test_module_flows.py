@@ -1,11 +1,16 @@
-from datetime import date
+from datetime import date, datetime, timezone as utc_timezone
+from decimal import Decimal
+from urllib.parse import urlencode
 from unittest.mock import patch
 
 from django.core import mail
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework.test import APIClient
 
 from adminauth.models import Country, MainRoles, MenuDetails, Permissions, UserAdmin
+from attendance.models import AttendanceHoliday, CandidateAttendance, FacultyAttendance, FacultySalaryRate, LeaveApplication, LeaveType
+from candidate.views import admission_capacity_error
 from candidate.models import AdmissionApplication, Candidate
 from course.models import Course, CourseClass, CourseSubjects, FacultyCourseAllocation, LessonPlan, LessonPlanUnit, StudentSubjectAllocation, Subject
 from enrollments.models import Enrollments
@@ -109,7 +114,7 @@ class ModuleFlowTests(TestCase):
             **self.scope, subject_id=self.subject.id, title="Programming", prepared_by=str(self.teacher.id), og_code="TEST",
         )
         unit = LessonPlanUnit.objects.create(lesson_plan_id=plan.id, unit_title="Arrays", unit_number=1,
-            planned_lectures=2, og_code="TEST")
+            planned_lectures=2, planned_start_date="2026-12-20", og_code="TEST")
         FacultyCourseAllocation.objects.create(
             academic_year_id=self.year.id, course_id=self.course.id, semester_id=self.semester.id,
             subject_id=self.subject.id, faculty_id=str(self.teacher.id), og_code="TEST",
@@ -127,11 +132,21 @@ class ModuleFlowTests(TestCase):
         lecture = {**self.scope, "lecture_date": "2026-12-10", "timetable_slot_id": slot_id,
                    "subject_id": self.subject.id, "teaching_method": "Demonstration",
                    "lesson_plan_units": [{"unit_id": unit.id, "status": "INCOMPLETE", "lecture_count": "1.0"}]}
+        available = self.post("course", "get-lesson-plan-units-for-the-day", {**self.scope, "date": lecture["lecture_date"], "subject_id": self.subject.id}, client=teacher)
+        self.assertEqual([row["id"] for row in available["data"]], [unit.id])
         self.assertEqual(self.post("schedule", "save-new-lecture-entry", lecture, client=teacher)["n"], 1)
         self.assertEqual(self.post("schedule", "save-new-lecture-entry", lecture, client=teacher)["n"], 0)
         attendance = {"attendance_date": lecture["lecture_date"], "timetable_slot_id": slot_id,
                       "candidate_id": str(self.student.id), "attendance_status": "PRESENT"}
-        self.assertEqual(self.post("attendance", "mark-candidate-attendance", attendance, client=teacher)["n"], 1)
+        invalid = self.post("attendance", "mark-candidate-attendance", {
+            **attendance, "candidate_ids": [str(self.student.id), "not-on-roster"],
+        }, client=teacher)
+        self.assertEqual(invalid["n"], 0)
+        self.assertTrue(CandidateAttendance.objects.get(candidate_id=self.student.id).absent)
+        marked = self.post("attendance", "mark-candidate-attendance", {
+            **attendance, "candidate_ids": [str(self.student.id), str(self.student.id)],
+        }, client=teacher)
+        self.assertEqual(len(marked["data"]), 1)
         saved = LectureEntry.objects.get(timetable_slot_id=slot_id)
         roster = self.post("schedule", "get-students-list-for-the-lecture", {"register_scope": "college", "lecture_entry_id": saved.id})
         self.assertEqual(roster["data"][0]["attendance_percentage"], 100)
@@ -141,7 +156,12 @@ class ModuleFlowTests(TestCase):
         self.assertEqual(upload["n"], 1, upload)
         self.assertEqual(self.get("course", "study-material-library", client=student)["count"], 0)
         self.post("course", f"study-material-library/{upload['data']['id']}/publication", {"published": True})
-        self.assertEqual(self.get("course", "study-material-library", client=student)["data"][0]["title"], "Arrays recap")
+        materials = self.get("course", f"study-material-library?lecture_entry_id={saved.id}&material_type=TEXT&options=1", client=student)
+        self.assertEqual(materials["data"][0]["title"], "Arrays recap")
+        self.assertEqual(materials["options"]["subject_id"][0]["label"], "CS1 · Programming")
+        self.assertEqual(self.get("course", f"study-material-library?lecture_entry_id={saved.id}&material_type=FILE", client=student)["count"], 0)
+        register = self.post("schedule", "executed-lecture-entry-list", {"register_scope": "college"})
+        self.assertEqual(register["data"][0]["material_count"], 1)
         with patch("adminauth.dashboard.timezone.localdate", return_value=date(2026, 12, 10)):
             stats = self.get("adminauth", "dashboard-statistics?weeks=4", client=student)["data"]
         self.assertEqual(stats["attendance"], {"present": 1, "absent": 0, "marked": 1})
@@ -244,3 +264,167 @@ class ModuleFlowTests(TestCase):
         UserAdmin.objects.create(name="Closed college", user_type=4, status=False, og_code="TEST")
         counts = self.post("reports", "get-college-report-counts-api")["data"]
         self.assertEqual((counts["total_active_colleges"], counts["total_inactive_colleges"]), (1, 1))
+
+
+    def test_faculty_allocation_status_and_class_exclusivity(self):
+        second = UserAdmin.objects.create_user(email="second@example.test", role=5, user_type=5, og_code="TEST")
+        other = ClassGroup.objects.create(class_name="Second division", semester_ids=[self.semester.id], og_code="TEST")
+        CourseClass.objects.create(course_id=self.course.id, class_id=other.id, og_code="TEST")
+        CourseSubjects.objects.create(course_id=self.course.id, subject_id=self.subject.id, semester_no=self.semester.id, og_code="TEST")
+        route = "allocate-subjects-to-faculty"
+        status = self.post("course", "faculty-subject-allocation-status", self.scope)
+        self.assertEqual(status["data"][0]["faculty_ids"], [])
+        assignment = {**self.scope, "faculty_id": str(self.teacher.id), "subject_ids": [self.subject.id]}
+        self.assertEqual(self.post("course", route, assignment)["n"], 1)
+        self.assertEqual(self.post("course", route, {**assignment, "faculty_id": str(second.id)})["n"], 0)
+        self.assertEqual(self.post("course", route, {**assignment, "faculty_id": str(second.id), "class_id": other.id})["n"], 1)
+        self.assertEqual(self.post("course", "faculty-subject-allocation-status", self.scope)["data"][0]["faculty_ids"], [str(self.teacher.id)])
+        self.assertEqual(self.post("course", route, {**assignment, "subject_ids": []})["n"], 1)
+        self.assertEqual(self.post("course", "faculty-subject-allocation-status", self.scope)["data"][0]["faculty_ids"], [])
+
+    def test_bulk_student_allocation_preserves_prior_subjects_and_validates_class(self):
+        AdmissionApplication.objects.create(candidate_id=str(self.student.id), og_code="TEST",
+            academic_year_id=self.year.id, course_id=self.course.id, class_group_id=self.group.id)
+        elective = Subject.objects.create(subject_name="Elective", subject_code="E1", og_code="TEST")
+        other_class = ClassGroup.objects.create(class_name="Another division", semester_ids=[self.semester.id], og_code="TEST")
+        CourseSubjects.objects.create(course_id=self.course.id, class_id=self.group.id, semester_no=self.semester.id,
+            subject_id=elective.id, og_code="TEST")
+        listed = self.post("course", "subject-list-by-course-and-semester", self.scope)
+        self.assertEqual([item["id"] for item in listed["data"]], [elective.id])
+        payload = {**self.scope, "student_ids": [str(self.student.id)], "subject_ids": [elective.id]}
+        self.assertEqual(self.post("course", "allocate-subjects-to-student", {**payload, "class_id": other_class.id})["n"], 0)
+        self.assertEqual(self.post("course", "allocate-subjects-to-student", payload)["n"], 1)
+        self.assertEqual(self.post("course", "allocate-subjects-to-student", payload)["n"], 1)
+        self.assertSetEqual(set(StudentSubjectAllocation.objects.filter(isActive=True).values_list("subject_id", flat=True)),
+            {elective.id, self.subject.id})
+        self.assertEqual(StudentSubjectAllocation.objects.filter(isActive=True).count(), 2)
+
+    def test_practical_batch_assignment_and_timetable_validation(self):
+        Candidate.objects.filter(pk=self.student.id).update(
+            academic_year_id=self.year.id, course_id=self.course.id, class_group_id=self.group.id, semester_id=self.semester.id,
+        )
+        path = "practical-batches"
+        a = self.post("schedule", path, {**self.scope, "name": "Batch A"})["data"]["id"]
+        b = self.post("schedule", path, {**self.scope, "name": "Batch B"})["data"]["id"]
+        self.get("schedule", path + "?" + urlencode({**self.scope, "roster": 1}), client=self.as_user(self.student), status=403)
+        one = {"id": a, "student_ids": [str(self.student.id)]}
+        duplicate = {"id": b, "student_ids": one["student_ids"]}
+        self.post("schedule", path, {**self.scope, "assignments": [one, duplicate]}, status=400)
+        self.post("schedule", path, {**self.scope, "assignments": [one, {**duplicate, "student_ids": []}]})
+        result = self.get("schedule", path + "?" + urlencode({**self.scope, "roster": 1}))
+        self.assertEqual(result["data"]["batches"][0]["student_ids"], one["student_ids"])
+        self.assertEqual(result["data"]["students"][0]["id"], str(self.student.id))
+        FacultyCourseAllocation.objects.create(**self.scope, subject_id=self.subject.id, faculty_id=str(self.teacher.id), og_code="TEST")
+        Subject.objects.filter(pk=self.subject.id).update(subject_type="THEORY_PRACTICAL")
+        template = self.post("schedule", "add-template", {**self.scope, "class_group_id": self.group.id, "template_name": "Practical"})
+        slot_id = template["data"]["slots"][0]["id"]
+        payload = {"slot_id": slot_id, "subject_id": self.subject.id, "faculty_id": str(self.teacher.id), "lecture_type": "PRACTICAL"}
+        self.assertEqual(self.post("schedule", "slot-edit", payload)["n"], 0)
+        self.assertEqual(self.post("schedule", "slot-edit", {**payload, "batch_id": a})["data"]["batch_id"], a)
+        theory = self.post("schedule", "slot-edit", {**payload, "lecture_type": "THEORY", "batch_id": b})
+        self.assertIsNone(theory["data"]["batch_id"])
+
+    def test_enrollment_capacity_counts_students_across_semesters(self):
+        CourseClass.objects.filter(course_id=self.course.id, class_id=self.group.id).update(max_enrollment=1)
+        scope = {"academic_year_id": str(self.year.id), "course_id": str(self.course.id), "class_group_id": str(self.group.id)}
+        Candidate.objects.filter(pk=self.student.id).update(**scope, semester_id=self.semester.id)
+        self.student.refresh_from_db()
+        other_semester = Semester.objects.create(semester_name="Semester 2", semester_number=2)
+        self.assertIn("limit of 1", admission_capacity_error({**scope, "semester_id": other_semester.id}, "TEST"))
+        self.assertIsNone(admission_capacity_error({**scope, "semester_id": other_semester.id}, "TEST", self.student))
+
+    def test_staff_punch_requires_locations_and_protects_employee_records(self):
+        teacher = self.as_user(self.teacher)
+        coords = {"latitude": "18.6000000", "longitude": "73.8200000"}
+        self.post("attendance", "staff-punch", {"action": "check_in"}, client=teacher, status=400)
+        self.post("attendance", "staff-punch", {"action": "check_out", "location": coords}, client=teacher, status=400)
+        with patch("attendance.staff_workspace.timezone.now", return_value=datetime(2026, 12, 9, 19, 0, tzinfo=utc_timezone.utc)):
+            self.post("attendance", "staff-punch", {"action": "check_in", "location": coords}, client=teacher)
+            self.post("attendance", "staff-punch", {"action": "check_in", "location": coords}, client=teacher, status=400)
+        with patch("attendance.staff_workspace.timezone.now", return_value=datetime(2026, 12, 10, 2, 0, tzinfo=utc_timezone.utc)):
+            result = self.post("attendance", "staff-punch", {"action": "check_out", "location": coords}, client=teacher)
+        self.assertEqual(Decimal(str(result["data"]["total_hours"])), Decimal("7.00"))
+        self.assertEqual(result["data"]["date"], "2026-12-10")
+        self.get("attendance", f"staff-punch?faculty_id={self.admin.id}", client=teacher, status=403)
+        self.assertEqual(self.get("attendance", f"staff-punch?faculty_id={self.teacher.id}")["data"][0]["check_out_location"]["latitude"], 18.6)
+
+    def test_staff_import_and_payroll_apply_location_leave_and_holiday_rules(self):
+        UserAdmin.objects.filter(pk=self.teacher.id).update(employee_code="EMP-1")
+        header = ("employee_code,attendance_date,check_in,check_out,check_in_latitude,check_in_longitude,"
+                  "check_out_latitude,check_out_longitude\n")
+        data = header + "EMP-1,2026-12-01,09:00,17:00,18,73,18,73\n"
+        with patch("attendance.staff_workspace.staff_today", return_value=date(2026, 12, 9)):
+            self.post("attendance", "staff-attendance-import", {"file": SimpleUploadedFile("punches.csv", data.encode())}, format="multipart")
+            self.post("attendance", "staff-attendance-import", {"file": SimpleUploadedFile("punches.csv", data.encode())}, format="multipart", status=400)
+        self.assertEqual(FacultyAttendance.objects.get().check_out_location, {"latitude": 18, "longitude": 73})
+        AttendanceHoliday.objects.create(holiday_date="2026-12-02", name="Holiday", og_code="TEST")
+        FacultyAttendance.objects.create(faculty_id=str(self.teacher.id), attendance_date="2026-12-03",
+            check_in=datetime(2026, 12, 3, 4, 0, tzinfo=utc_timezone.utc), og_code="TEST")
+        LeaveType.objects.create(leave_type_name="Unpaid leave", is_paid=False, og_code="TEST")
+        LeaveApplication.objects.create(applicant_id=str(self.teacher.id), leave_type="Unpaid leave", applicant_type="FACULTY",
+            start_date="2026-12-04", end_date="2026-12-04", number_of_days=1, status="APPROVED", og_code="TEST")
+        self.post("attendance", "staff-payroll", {"faculty_id": str(self.teacher.id), "month": "2026-12", "monthly_amount": "31000"})
+        with patch("attendance.staff_workspace.staff_today", return_value=date(2026, 12, 5)):
+            report = self.get("attendance", f"staff-payroll?faculty_id={self.teacher.id}&month=2026-12")["data"]
+        self.assertEqual([row["status"] for row in report["rows"]], ["Present", "Holiday", "Missing check-out", "Unpaid leave"])
+        self.assertEqual(Decimal(str(report["calculated_amount"])), Decimal("2000"))
+
+    def test_staff_lecture_report_limits_hod_to_department(self):
+        hod = UserAdmin.objects.create_user(email="hod@example.test", role=5, user_type=5, faculty_sub_role="HOD", department_id=10, og_code="TEST")
+        other = UserAdmin.objects.create_user(email="other-department@example.test", role=5, user_type=5, department_id=20, og_code="TEST")
+        UserAdmin.objects.filter(pk=self.teacher.id).update(department_id=10)
+        for member in (self.teacher, other):
+            plan = LessonPlan.objects.create(**self.scope, subject_id=self.subject.id, title=member.email,
+                prepared_by=str(member.id), total_planned_lectures=2, og_code="TEST")
+            LessonPlanUnit.objects.create(lesson_plan_id=plan.id, unit_title="Arrays", unit_number=1, status="COMPLETE", og_code="TEST")
+        self.get("schedule", "staff-lecture-report", client=self.as_user(self.teacher), status=403)
+        report = self.get("schedule", "staff-lecture-report", client=self.as_user(hod))
+        self.assertEqual([row["title"] for row in report["data"]], [self.teacher.email])
+        self.assertEqual(report["data"][0]["complete"], 1)
+        self.assertEqual(self.get("schedule", "staff-lecture-report")["count"], 2)
+
+
+    def test_employee_master_saves_the_rate_used_by_payroll(self):
+        employee_fields = {
+            "first_name": "Meera", "last_name": "Shah", "email": "payroll-new@example.test",
+            "mobilenumber": "1234567890", "employee_code": "SAL-001", "languages": [],
+            "monthly_salary": "42000.50",
+        }
+        with patch("adminauth.views.staff_today", return_value=date(2026, 12, 10)):
+            created = self.post("adminauth", "add-faculty", employee_fields)
+            self.assertEqual(created["n"], 1, created.get("msg"))
+            employee_id = created["data"]["id"]
+            past_rate = FacultySalaryRate.objects.create(
+                faculty_id=employee_id, og_code="TEST", effective_month=date(2026, 11, 1),
+                monthly_amount=Decimal("40000.00"),
+            )
+            failed = self.post("adminauth", "update-faculty", {
+                **employee_fields, "facultyid": employee_id, "monthly_salary": "-5",
+            })
+            self.assertEqual(failed["n"], 0)
+            denied = self.post("adminauth", "update-faculty", {
+                **employee_fields, "facultyid": employee_id, "monthly_salary": "1.00",
+            }, client=self.as_user(self.teacher))
+            self.assertEqual(denied["n"], 0)
+            result = self.post("adminauth", "update-faculty", {
+                **employee_fields, "facultyid": employee_id, "monthly_salary": "45000.25",
+            })
+            self.assertEqual(result["n"], 1, result.get("msg"))
+
+        past_rate.refresh_from_db()
+        self.assertEqual(past_rate.monthly_amount, Decimal("40000.00"))
+        self.assertEqual(FacultySalaryRate.objects.get(
+            faculty_id=employee_id, effective_month=date(2026, 12, 1),
+        ).monthly_amount, Decimal("45000.25"))
+
+        UserAdmin.objects.filter(pk__in=[self.admin.id, self.teacher.id]).update(name="Existing staff")
+        with patch("adminauth.views.staff_today", return_value=date(2026, 12, 10)):
+            employees = self.get("adminauth", "faculty-list?include_salary=1")["data"]
+            record = next(item for item in employees if item["id"] == employee_id)
+            self.assertEqual(record["monthly_salary"], "45000.25")
+            public_rows = self.get("adminauth", "faculty-list?include_salary=1", client=self.as_user(self.teacher))["data"]
+            self.assertTrue(all("monthly_salary" not in row for row in public_rows))
+
+        with patch("attendance.staff_workspace.staff_today", return_value=date(2026, 12, 10)):
+            payroll = self.get("attendance", f"staff-payroll?faculty_id={employee_id}&month=2026-12")
+        self.assertEqual(Decimal(str(payroll["data"]["monthly_amount"])), Decimal("45000.25"))

@@ -4,10 +4,12 @@ from rest_framework.generics import GenericAPIView
 import json
 from datetime import datetime, date, timedelta, time
 from django.utils import timezone
+from django.db import transaction
 from django.db.models import Q
 from adminauth.portal import PortalAuthentication
 
 from .models import *
+from .staff_workspace import Coordinates, location_values
 from master.models import *
 from candidate.models import *
 from candidate.serializers import *
@@ -1105,6 +1107,7 @@ class MarkFacultyAttendance(GenericAPIView):
     authentication_classes=[UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
+    @transaction.atomic
     def post(self, request):
         request_data, error_response = handle_request_body(request)
         if error_response:
@@ -1114,13 +1117,16 @@ class MarkFacultyAttendance(GenericAPIView):
         if user is None:
             return _error_response(request, 'logged in user not found')
 
+        if not _is_admin_user(user):
+            return _error_response(request, 'Use Staff Attendance to record a location-verified check-in or check-out.')
+
         faculty_id = request_data.get('faculty_id') or str(user.id)
         if faculty_id in (None, ""):
             return _error_response(request, 'Could not determine the faculty.')
         if str(faculty_id) != str(user.id) and not _is_admin_user(user):
             return _error_response(request, 'You are only allowed to mark your own attendance.')
 
-        faculty_user = UserAdmin.objects.filter(id=faculty_id, isActive=True,og_code=str(request.user.og_code)).first()
+        faculty_user = UserAdmin.objects.select_for_update().filter(id=faculty_id, isActive=True,og_code=str(request.user.og_code)).first()
         if faculty_user is None:
             return _error_response(request, 'Faculty not found.')
 
@@ -1155,10 +1161,21 @@ class MarkFacultyAttendance(GenericAPIView):
             if check_out < check_in:
                 return _error_response(request, 'Check-out cannot be before check-in.')
 
+        locations = {}
+        for field, stamp in (("check_in", check_in), ("check_out", check_out)):
+            if stamp is not None:
+                location = Coordinates(data=request_data.get(field + "_location"))
+                if not location.is_valid():
+                    return _error_response(request, f"A valid location is required for {field.replace('_', ' ')}.")
+                locations[field + "_location"] = location_values(location.validated_data)
+
         fa, _ = FacultyAttendance.objects.get_or_create(
             faculty_id=str(faculty_id),
             attendance_date=attendance_date,
-            defaults={'createdBy': str(user.id), 'isActive': True})
+            defaults={'createdBy': str(user.id), 'isActive': True, 'og_code': str(request.user.og_code)})
+        for field, location in locations.items():
+            setattr(fa, field, location)
+        fa.og_code = str(request.user.og_code)
         fa.updatedBy = str(user.id)
         fa.updatedAt = timezone.now()
         if check_in is not None:
@@ -1434,7 +1451,6 @@ class DeleteHoliday(GenericAPIView):
 
 import json
 
-from django.db import transaction
 from django.utils import timezone
 from rest_framework import permissions, serializers
 from rest_framework.generics import GenericAPIView
@@ -1443,7 +1459,9 @@ from rest_framework.response import Response
 
 class CandidateAttendanceMarkInputSerializer(serializers.Serializer):
     timetable_slot_id = serializers.IntegerField(min_value=1)
-    candidate_id = serializers.CharField(max_length=255)
+    candidate_ids = serializers.ListField(
+        child=serializers.CharField(max_length=255), allow_empty=False,
+    )
     attendance_date = serializers.DateField(
         input_formats=["%Y-%m-%d"]
     )
@@ -1509,9 +1527,9 @@ class MarkCandidateAttendance(GenericAPIView):
                 "timetable_slot_id": request_data.get(
                     "timetable_slot_id"
                 ),
-                "candidate_id": (
-                    request_data.get("candidate_id")
-                    or request_data.get("student_id")
+                "candidate_ids": (
+                    request_data["candidate_ids"] if "candidate_ids" in request_data
+                    else [request_data.get("candidate_id") or request_data.get("student_id")]
                 ),
                 "attendance_date": request_data.get(
                     "attendance_date"
@@ -1533,7 +1551,8 @@ class MarkCandidateAttendance(GenericAPIView):
         faculty_id = str(request.user.id)
         og_code = str(request.user.og_code)
         attendance_date = values["attendance_date"]
-        candidate_id = values["candidate_id"]
+        candidate_ids = list(dict.fromkeys(values["candidate_ids"]))
+        bulk = "candidate_ids" in request_data
 
         try:
             with transaction.atomic():
@@ -1569,10 +1588,10 @@ class MarkCandidateAttendance(GenericAPIView):
                         "Save the lecture entry before marking attendance."
                     )
 
-                attendance = (
+                attendances = list(
                     CandidateAttendance.objects.select_for_update()
                     .filter(
-                        candidate_id=candidate_id,
+                        candidate_id__in=candidate_ids,
                         timetable_slot_id=str(slot.id),
                         academic_year_id=str(lecture.academic_year_id),
                         course_id=str(lecture.course_id),
@@ -1583,55 +1602,57 @@ class MarkCandidateAttendance(GenericAPIView):
                         isActive=True,
                         og_code=og_code,
                     )
-                    .first()
+                    .order_by("id")
                 )
 
-                if attendance is None:
+                if {row.candidate_id for row in attendances} != set(candidate_ids):
                     raise ValueError(
                         "Student attendance was not initialized "
                         "for this lecture."
                     )
 
-                previous_status = (
-                    "ABSENT" if attendance.absent else "PRESENT"
-                )
                 new_status = values["attendance_status"]
                 now = timezone.now()
+                results = []
+                for attendance in attendances:
+                    previous_status = (
+                        "ABSENT" if attendance.absent else "PRESENT"
+                    )
 
-                attendance.absent = new_status == "ABSENT"
-                attendance.updatedBy = faculty_id
-                attendance.updatedAt = now
-                attendance.save(update_fields=[
-                    "absent",
-                    "updatedBy",
-                    "updatedAt",
-                ])
+                    attendance.absent = new_status == "ABSENT"
+                    attendance.updatedBy = faculty_id
+                    attendance.updatedAt = now
+                    attendance.save(update_fields=[
+                        "absent",
+                        "updatedBy",
+                        "updatedAt",
+                    ])
 
-                # Append a new log for every successful marking action.
-                # Do not update an existing log.
-                log = LectureAttendanceDetail.objects.create(
-                    attendance_session_id=attendance.id,
-                    student_id=attendance.candidate_id,
-                    attendance_status=new_status,
-                    marked_by=faculty_id,
-                    remarks=values.get("remarks"),
-                    isActive=True,
-                    og_code=og_code,
-                    createdBy=faculty_id,
-                )
+                    # Append a new log for every successful marking action.
+                    # Do not update an existing log.
+                    log = LectureAttendanceDetail.objects.create(
+                        attendance_session_id=attendance.id,
+                        student_id=attendance.candidate_id,
+                        attendance_status=new_status,
+                        marked_by=faculty_id,
+                        remarks=values.get("remarks"),
+                        isActive=True,
+                        og_code=og_code,
+                        createdBy=faculty_id,
+                    )
 
-                result = {
-                    "attendance_id": attendance.id,
-                    "lecture_entry_id": lecture.id,
-                    "candidate_id": attendance.candidate_id,
-                    "timetable_slot_id": attendance.timetable_slot_id,
-                    "attendance_date": attendance_date.isoformat(),
-                    "previous_status": previous_status,
-                    "attendance_status": new_status,
-                    "absent": attendance.absent,
-                    "log_id": log.id,
-                    "marked_at": log.marked_at.isoformat(),
-                }
+                    results.append({
+                        "attendance_id": attendance.id,
+                        "lecture_entry_id": lecture.id,
+                        "candidate_id": attendance.candidate_id,
+                        "timetable_slot_id": attendance.timetable_slot_id,
+                        "attendance_date": attendance_date.isoformat(),
+                        "previous_status": previous_status,
+                        "attendance_status": new_status,
+                        "absent": attendance.absent,
+                        "log_id": log.id,
+                        "marked_at": log.marked_at.isoformat(),
+                    })
 
         except ValueError as exc:
             return self._respond(request, 0, str(exc))
@@ -1640,7 +1661,7 @@ class MarkCandidateAttendance(GenericAPIView):
             request,
             1,
             "Attendance marked successfully.",
-            result,
+            results if bulk else results[0],
         )
 def _require_admin(request, message='You are not allowed to perform this action.'):
     applicant = _requesting_admin(request)

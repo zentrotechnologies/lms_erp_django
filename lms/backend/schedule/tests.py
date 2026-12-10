@@ -340,6 +340,7 @@ class TemplateSlotEditAPITest(ScheduleAPITestBase):
         self.assertEqual(response.data['msg'], 'Timetable slot not found.')
 
     def test_successful_update(self):
+        Subject.objects.filter(pk=self.subject.id).update(subject_type="PRACTICAL")
         response = self._post('/api/schedule/slot-edit', {
             'template_id': self.template.id,
             'lecture_day': 0,
@@ -534,6 +535,7 @@ class CourseFilterListAPITest(ScheduleAPITestBase):
 class AddTemplateAPITest(ScheduleAPITestBase):
     def setUp(self):
         super().setUp()
+        TimetableTemplate.objects.filter(pk=self.template.id).update(isActive=False)
         CourseClass.objects.create(course_id=self.course.id, class_id=self.class_group.id, og_code='TC001')
 
     def _payload(self, **overrides):
@@ -646,10 +648,10 @@ class AddTemplateAPITest(ScheduleAPITestBase):
         self.assertEqual(slots[2].start_time, '12:00')
         self.assertEqual(slots[2].end_time, '13:30')
 
-    def test_duplicate_template_name_rejected(self):
+    def test_second_template_in_same_scope_rejected_even_with_different_name(self):
         self._post('/api/schedule/add-template', self._payload())
-        response = self._post('/api/schedule/add-template', self._payload())
+        response = self._post('/api/schedule/add-template', self._payload(template_name="Another timetable"))
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['n'], 0)
-        self.assertEqual(response.data['msg'], 'A template with this name already exists for this class and semester')
+        self.assertEqual(response.data['msg'], 'A timetable template already exists for this academic year, course, class, and semester')

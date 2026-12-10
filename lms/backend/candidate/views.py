@@ -2503,6 +2503,33 @@ class UpdateCandidateProfilePicture(GenericAPIView):
 # ============================================================
 
 
+def admission_capacity_error(scope, org, candidate=None):
+    values = {
+        field: scope.get(field, getattr(candidate, field, None))
+        for field in ("academic_year_id", "course_id", "class_group_id")
+    }
+    if candidate and all(getattr(candidate, field) == value for field, value in values.items()):
+        return None
+    if not all(values.values()):
+        return None
+    course = Course.objects.select_for_update().filter(pk=values["course_id"], og_code=org, isActive=True).first()
+    if course is None:
+        return "Course not found."
+    mapping = CourseClass.objects.filter(
+        course_id=course.id, class_id=values["class_group_id"], og_code=org, isActive=True,
+    ).first()
+    if mapping is None:
+        return "Class is not available for the selected course."
+    if mapping.max_enrollment is None:
+        return None
+    applicants = Candidate.objects.filter(**values, og_code=org, isActive=True)
+    if candidate:
+        applicants = applicants.exclude(pk=candidate.pk)
+    if applicants.count() >= mapping.max_enrollment:
+        return f"Class enrollment limit of {mapping.max_enrollment} reached for this academic year."
+    return None
+
+
 class AddAdmission(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
@@ -2758,6 +2785,9 @@ class AddAdmission(GenericAPIView):
 
         try:
             with transaction.atomic():
+                capacity_error = admission_capacity_error(serializer.validated_data, request.user.og_code)
+                if capacity_error:
+                    return self._respond(encryped_header, {"n": 0, "msg": capacity_error, "data": {}})
                 candidate = serializer.save()
 
                 application_number = _value('application_number')
@@ -3392,6 +3422,9 @@ class UpdateAdmission(GenericAPIView):
                     }
                     return self._respond(encryped_header, response_)
 
+                capacity_error = admission_capacity_error(serializer.validated_data, request.user.og_code, candidate)
+                if capacity_error:
+                    return self._respond(encryped_header, {"n": 0, "msg": capacity_error, "data": {}})
                 serializer.save()
 
                 application_fields = [

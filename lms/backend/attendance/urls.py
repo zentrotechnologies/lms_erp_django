@@ -1,3 +1,4 @@
+from .staff_workspace import StaffPunch, StaffAttendanceImport, StaffPayroll
 from django.contrib import admin
 from django.urls import path,include
 from .import views as v
@@ -7,6 +8,9 @@ urlpatterns = [
 
     path('mark-candidate-attendance',v.MarkCandidateAttendance.as_view(),name='mark-candidate-attendance'),
 
+    path('staff-punch', StaffPunch.as_view()),
+    path('staff-attendance-import', StaffAttendanceImport.as_view()),
+    path('staff-payroll', StaffPayroll.as_view()),
     path('mark-faculty-attendance',v.MarkFacultyAttendance.as_view(),name='mark-faculty-attendance'),
     path('faculty-daily-attendance',v.FacultyDailyAttendance.as_view(),name='faculty-daily-attendance'),
     path('faculty-attendance-summary',v.FacultyAttendanceSummary.as_view(),name='faculty-attendance-summary'),

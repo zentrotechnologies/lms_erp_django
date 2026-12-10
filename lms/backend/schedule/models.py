@@ -44,6 +44,24 @@ class TimetableTemplate(TrackingModel):
     created_by = models.CharField(max_length=255)
     og_code = models.CharField(max_length=150, null=True, blank=True)
 
+class PracticalBatch(TrackingModel):
+    academic_year_id = models.BigIntegerField()
+    course_id = models.BigIntegerField()
+    class_id = models.BigIntegerField()
+    semester_id = models.BigIntegerField()
+    name = models.CharField(max_length=100)
+    student_ids = models.JSONField(default=list)
+    og_code = models.CharField(max_length=150)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("og_code", "academic_year_id", "course_id", "class_id", "semester_id", "name"),
+                name="uniq_practical_batch_name",
+            ),
+        ]
+
+
 class TimetableSlot(TrackingModel):
     timetable_template_id = models.BigIntegerField(db_index=True)
     period_number = models.PositiveSmallIntegerField()#lecture no
@@ -55,6 +73,7 @@ class TimetableSlot(TrackingModel):
     subject_id = models.CharField(max_length=30, null=True, blank=True)
     faculty_id = models.CharField(max_length=255, db_index=True)
     room_number = models.CharField(max_length=50, null=True, blank=True)
+    batch_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     
     og_code = models.CharField(max_length=150, null=True, blank=True)
 

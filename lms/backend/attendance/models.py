@@ -36,6 +36,8 @@ class FacultyAttendance(TrackingModel):
     attendance_date = models.DateField(db_index=True,null=True, blank=True)
     check_in = models.DateTimeField(null=True, blank=True)
     check_out = models.DateTimeField(null=True, blank=True)
+    check_in_location = models.JSONField(null=True, blank=True)
+    check_out_location = models.JSONField(null=True, blank=True)
     total_hours = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
     is_late = models.BooleanField(default=False)
     is_early = models.BooleanField(default=False)
@@ -99,6 +101,7 @@ class LeaveAdjacentLecture(TrackingModel):
 
 class LeaveType(TrackingModel):
     leave_type_name = models.CharField(max_length=255, unique=True, db_index=True)
+    is_paid = models.BooleanField(null=True, blank=True)
     units = models.CharField(max_length=50, default="Days")
     description = models.TextField(null=True, blank=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
@@ -116,3 +119,15 @@ class LeaveTypeAllotment(TrackingModel):
     class Meta:
         db_table = 'attendance_leave_type_allotment'
         unique_together = ('leave_type_id', 'designation_id', 'academic_year_id')
+
+
+class FacultySalaryRate(TrackingModel):
+    faculty_id = models.UUIDField(db_index=True)
+    effective_month = models.DateField()
+    monthly_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    og_code = models.CharField(max_length=150)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("og_code", "faculty_id", "effective_month"), name="uniq_faculty_pay_month"),
+        ]
