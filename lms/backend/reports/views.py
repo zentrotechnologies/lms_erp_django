@@ -186,8 +186,8 @@ class GetCollegeReportCountsApi(GenericAPIView):
         total_colleges=college_objs.count()
         total_parent_colleges=college_objs.filter(user_type=3,is_parent_college=True,is_member=False,).count()
         total_sub_colleges=college_objs.filter(user_type=4,is_parent_college=False,is_member=False,).count()
-        total_active_colleges=0
-        total_inactive_colleges=0
+        total_active_colleges = college_objs.filter(status=True, deactivate=False).count()
+        total_inactive_colleges = total_colleges - total_active_colleges
 
 
 

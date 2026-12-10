@@ -18,8 +18,14 @@ from django.contrib import admin
 from django.urls import path, include
 from django.conf import settings
 from django.conf.urls.static import static
+from django.http import Http404
+
+
+def private_study_material(request, file_path):
+    raise Http404
 
 urlpatterns = [
+    path('media/study_materials/<path:file_path>', private_study_material),
     path('admin/', admin.site.urls),
     #frontend
 

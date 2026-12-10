@@ -3793,6 +3793,7 @@ class GetCourseStudentList(GenericAPIView):
         student_objs = Candidate.objects.filter(id__in=admission_classes, isActive=True, og_code=og_code)
         students_list = []
         for student in CandidateSerializer(student_objs, many=True).data:
+            student.pop('password', None)
             class_id = admission_classes.get(student['id']) or student['class_group_id']
             if selected_class_id and class_id != selected_class_id:
                 continue

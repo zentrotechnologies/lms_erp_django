@@ -320,7 +320,8 @@ class DropdownTestBase(TestCase):
         )
         CollegeCourses.objects.create(
             course_id=self.course.id,
-            training_center_id='college-uuid-123',
+            college_id='college-uuid-123',
+            og_code='TC001',
             isActive=True,
         )
 

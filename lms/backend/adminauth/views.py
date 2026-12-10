@@ -2,6 +2,9 @@ from django.shortcuts import render
 from rest_framework.response import Response
 from rest_framework.generics import GenericAPIView
 from .models import *
+from .portal import ADMIN_ROLES, is_teaching_staff, person_name
+from .navigation import available_designations, can_manage_menu_permissions, granted_menu_items
+from rest_framework.exceptions import ParseError
 from .serializers import *
 from lms.settings import *
 from django.contrib.auth.hashers import make_password,check_password
@@ -191,11 +194,16 @@ class UserLogin(GenericAPIView):
 
 
         if role_obj.id == 6:
-            user_object=Candidate.objects.filter(Q(isActive=True,username=username)|Q(isActive=True,email=username))
+            students = list(Candidate.objects.filter(isActive=True).filter(Q(username=username) | Q(email=username))[:2])
+            user_object = students[0] if len(students) == 1 else None
         elif role_obj.id == 7:
-            user_object=Parent.objects.filter(Q(isActive=True,username=username)|Q(isActive=True,email=username))
+            user_object=Parent.objects.filter(isActive=True).filter(Q(username=username) | Q(email=username)).first()
         else:
-            user_object = UserAdmin.objects.filter(Q(isActive=True,username=username)|Q(isActive=True,email=username)).first()
+            login_roles = ADMIN_ROLES if role_obj.id in ADMIN_ROLES else (role_obj.id,)
+            users = list(UserAdmin.objects.filter(
+                isActive=True, deactivate=False, role__in=login_roles,
+            ).filter(Q(username=username) | Q(email=username))[:2])
+            user_object = users[0] if len(users) == 1 else None
 
         if user_object is None:
             response_={
@@ -211,45 +219,44 @@ class UserLogin(GenericAPIView):
                 return Response(response_,status=200)
         else:
             designation_name='NA'
-            designation_id=0
             if role_obj.id == 6:
-                user_ser = CandidateSerializer(user_object)
                 designation_name="Student"
             elif role_obj.id == 7:
                 user_ser = ParentSerializer(user_object)
                 designation_name="Parent"
             elif user_object.role == 5:
-                designation_id=user_object.designation
                 user_ser = CustomUserAdminSerializer(user_object)
                 designation_name=user_ser.data['designation_name']
             else:
                 designation_name="Admin"
-                designation_id=user_object.designation
                 user_ser = UserAdminSerializer(user_object)
 
 
             check_user_password = check_password(password,user_object.password)
             if check_user_password == True:
-                role = user_object.role
-                print("designation_id",designation_id)
-                print("designation_name",designation_name)
-                print("user_object.role",user_object.role)
-                deactive_user_token = UserAdminToken.objects.filter(user_id=user_object.id).update(isActive=False)           
-                user_token= UserAdminToken.objects.create(user_id=user_object.id,authToken=user_object.token)
+                token_model = CandidateToken if role_obj.id == 6 else UserAdminToken
+                token_model.objects.filter(user_id=user_object.id).update(isActive=False)
+                user_token = token_model.objects.create(user_id=user_object.id, authToken=user_object.token)
 
-                menuIds = list(Permissions.objects.filter(role_id=designation_id, isActive=True).order_by('menu_id').values_list('menu_id',flat=True))
-                menuobj = MenuDetails.objects.filter(id__in=menuIds,isActive=True,).order_by('sort_order')
-                menu_serializer = MenuDetailsSerializer(menuobj, many=True)
+                menu_items = granted_menu_items(user_object)
 
 
-                user_data=user_ser.data
+                if role_obj.id == 6:
+                    user_data = {
+                        'id': str(user_object.id), 'role': 6, 'name': person_name(user_object),
+                        'username': user_object.username, 'email': user_object.email,
+                    }
+                else:
+                    user_data = user_ser.data
+                    user_data.pop("password", None)
+                    user_data['is_teaching'] = is_teaching_staff(user_object)
                 user_data['designation_name']=designation_name
 
                 response_={
                         "n": 1,                    
                         "msg": 'User logged in successfully',
                         "token":user_token.authToken,
-                        'menuItems':menu_serializer.data,
+                        'menuItems':menu_items,
                         "data":user_data,   
                         
                                  
@@ -1520,9 +1527,13 @@ class MainRoleList(GenericAPIView):
         else:
             return Response(response_,status=200)
 class MenuDetailList(GenericAPIView):
+    authentication_classes = [UserAdminJWTAuthentication]
+    permission_classes = (permissions.IsAuthenticated,)
+
     def get(self,request):
-        user_type = request.GET.get('user_type')
-        serobj = MenuDetails.objects.filter(isActive=True,user_type__icontains = str(user_type)).order_by('sort_order')
+        if not can_manage_menu_permissions(request.user):
+            return Response({"n": 0, "msg": "Designation Permissions access required."}, status=403)
+        serobj = MenuDetails.objects.filter(isActive=True).order_by('sort_order', 'id')
         serializer = MenuDetailsSerializer(serobj,many=True)
         response_={
             "n": 1,
@@ -1535,6 +1546,8 @@ class AddPermission(GenericAPIView):
     permission_classes = (permissions.IsAuthenticated,)
 
     def post(self, request):
+        if not can_manage_menu_permissions(request.user):
+            return Response({"n": 0, "msg": "Designation Permissions access required."}, status=403)
         encrypted_header = request.headers.get("encrypted", "")
 
         def api_response(n, msg, data=None):
@@ -1639,15 +1652,20 @@ class AddPermission(GenericAPIView):
                 "menu_id must contain valid positive integers."
             )
 
-        # Same role-based replacement behavior as your existing API.
         with transaction.atomic():
-            Permissions.objects.filter(role_id=role_id).delete()
-
-            for menu_id in menu_ids:
-                Permissions.objects.create(
-                    role_id=role_id,
-                    menu_id=menu_id,
-                )
+            designation = available_designations(request.user).select_for_update().filter(id=role_id).first()
+            if designation is None:
+                return api_response(0, "Designation not found in your college.")
+            if MenuDetails.objects.filter(id__in=menu_ids, isActive=True).count() != len(menu_ids):
+                return api_response(0, "One or more selected menus are unavailable.")
+            previous = Permissions.objects.filter(role_id=designation.id)
+            existing_ids = set(previous.filter(menu_id__in=menu_ids).values_list("menu_id", flat=True))
+            previous.exclude(menu_id__in=menu_ids).update(isActive=False)
+            previous.filter(menu_id__in=existing_ids).update(isActive=True)
+            Permissions.objects.bulk_create([
+                Permissions(role_id=designation.id, menu_id=menu_id)
+                for menu_id in menu_ids if menu_id not in existing_ids
+            ])
 
         return api_response(
             1,
@@ -1658,31 +1676,29 @@ class AddPermission(GenericAPIView):
             }
         )
 class GetPermission(GenericAPIView):
+    authentication_classes = [UserAdminJWTAuthentication]
+    permission_classes = (permissions.IsAuthenticated,)
+
     def post(self,request):
-        data = {}
-        data['role_id'] = request.data.get('roleid')
-        roleobj = Permissions.objects.filter(role_id=data['role_id'], isActive=True).order_by('menu_id')
-        if roleobj is not None:
-            serializer = PermissionsSerializer(roleobj,many=True)
-            for i in serializer.data:
-                menuobj=MenuDetails.objects.filter(id=int(i['menu_id'])).first()
-                i['menu_path'] = menuobj.menu_path
-                i['menu_name'] = menuobj.menu_name
-                i['parent_id'] = menuobj.parent_id
-                i['menu_icon'] = menuobj.menu_icon
-            response_= {
-                    "n": 1,
-                    'msg':'Permission found Successfully.',
-                    'data':serializer.data
-                }
-            return Response(response_,status=200)
-        else:
-            response_={
-                "n": 0,
-                'msg':'Data not found.',
-                'data':{}
-            }
-            return Response(response_,status=200)
+        if not can_manage_menu_permissions(request.user):
+            return Response({"n": 0, "msg": "Designation Permissions access required."}, status=403)
+        role_id = str(request.data.get("roleid", ""))
+        if not role_id.isascii() or not role_id.isdigit() or len(role_id) > 10:
+            return Response({"n": 0, "msg": "Select a valid designation."}, status=400)
+        designation = available_designations(request.user).filter(id=role_id).first()
+        if designation is None:
+            return Response({"n": 0, "msg": "Designation not found in your college."}, status=404)
+        active_menus = MenuDetails.objects.filter(isActive=True)
+        grants = Permissions.objects.filter(
+            role_id=designation.id, isActive=True, menu_id__in=active_menus.values("id"),
+        ).order_by("menu_id")
+        data = PermissionsSerializer(grants, many=True).data
+        by_id = active_menus.in_bulk({item["menu_id"] for item in data})
+        for item in data:
+            menu = by_id.get(item["menu_id"])
+            if menu:
+                item.update(menu_path=menu.menu_path, menu_name=menu.menu_name, parent_id=menu.parent_id, menu_icon=menu.menu_icon)
+        return Response({"n": 1, "msg": "Designation permissions loaded.", "data": data})
 class GetUserTypePermission(GenericAPIView):
     def post(self,request):
         data = {}

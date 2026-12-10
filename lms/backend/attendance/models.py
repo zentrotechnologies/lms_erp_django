@@ -47,12 +47,15 @@ class FacultyAttendance(TrackingModel):
 
 
 class AttendanceHoliday(TrackingModel):
-    holiday_date = models.DateField(unique=True, db_index=True)
+    holiday_date = models.DateField(db_index=True)
     name = models.CharField(max_length=150)
     og_code = models.CharField(max_length=150, null=True, blank=True)
     class Meta:
         db_table = 'attendance_holiday'
         ordering = ('holiday_date',)
+        constraints = [
+            models.UniqueConstraint(fields=('og_code', 'holiday_date'), name='unique_college_holiday_date'),
+        ]
 
 
 

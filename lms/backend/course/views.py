@@ -24,7 +24,10 @@ from adminauth.jwt import *
 from helpers.validations import *
 from rest_framework import permissions, serializers
 from django.db import transaction
+from django.utils import timezone
 from adminauth.views import save_file,sanitize_filename
+from adminauth.portal import is_portal_admin, person_name
+from uuid import UUID
 from adminauth.common import convertcreationdate
 from candidate.jwt import CandidateJWTAuthentication
 from schedule.models  import *
@@ -1356,6 +1359,7 @@ class StudyMaterialUploadInput(serializers.Serializer):
     lesson_plan_unit_id = serializers.IntegerField(min_value=1)
     title = serializers.CharField(max_length=255)
     description = serializers.CharField(required=False, allow_blank=True, default="")
+    is_published = serializers.BooleanField(required=False, default=False)
     material_type = serializers.ChoiceField(choices=["FILE", "TEXT", "LINK"])
     material_text = serializers.CharField(required=False, allow_blank=True, default="")
     material_link = serializers.URLField(required=False, allow_blank=True, max_length=2048, default="")
@@ -1411,6 +1415,7 @@ class UploadStudyMaterial(LectureStudyMaterialContext):
                     course_id=lecture.course_id, semester_id=lecture.semester_id, subject_id=plan.subject_id,
                     lecture_entry_id=lecture.id, lesson_plan_id=plan.id, lesson_plan_unit_id=unit.id,
                     title=values["title"], description=values["description"],
+                    is_published=values["is_published"], published_at=timezone.now() if values["is_published"] else None,
                 )
                 kind = values["material_type"]
                 if kind == "FILE":
@@ -2036,6 +2041,19 @@ class BulkUploadLessonPlan(GenericAPIView):
         semester_id = request.data.get("semester_id")
         subject_id = request.data.get("subject_id")
         excel_file = request.FILES.get("excel_file")
+        org = str(request.user.og_code)
+        prepared_by = str(request.user.id)
+        if faculty_id := request.data.get("faculty_id"):
+            if not is_portal_admin(request.user):
+                return Response({"n": 0, "msg": "Administrator access required."}, status=403)
+            try:
+                faculty_id = UUID(faculty_id)
+            except (TypeError, ValueError):
+                return self._respond(encryped_header, {"n": 0, "msg": "Select a valid faculty member.", "data": []})
+            faculty = UserAdmin.objects.filter(pk=faculty_id, og_code=org, role=5, isActive=True, deactivate=False).first()
+            if faculty is None:
+                return self._respond(encryped_header, {"n": 0, "msg": "Faculty member not found.", "data": []})
+            prepared_by = str(faculty.id)
 
         required_fields = {
             "academic_year_id": academic_year_id,
@@ -2166,25 +2184,30 @@ class BulkUploadLessonPlan(GenericAPIView):
         uploaded_plans = []
 
         with transaction.atomic():
+            scope = dict(
+                academic_year_id=academic_year_id, course_id=course_id, class_id=class_id,
+                semester_id=semester_id, subject_id=subject_id, prepared_by=prepared_by, og_code=org,
+            )
+            existing = LessonPlan.objects.filter(**scope, title__in=lesson_plan_rows, isActive=True)
+            existing_ids = list(existing.select_for_update().values_list("pk", flat=True))
+            if LessonPlanExecution.objects.filter(lesson_plan_id__in=existing_ids, isActive=True, og_code=org).exists():
+                return self._respond(encryped_header, {
+                    "n": 0, "msg": "A plan in this workbook already has lectures recorded. Use a new plan title to upload another plan.", "data": [],
+                })
             for title, unit_rows in lesson_plan_rows.items():
                 total_planned_lectures = sum(
                     unit["planned_lectures"] for unit in unit_rows
                 )
 
                 lesson_plan, created = LessonPlan.objects.update_or_create(
-                    academic_year_id=academic_year_id,
-                    course_id=course_id,
-                    class_id=class_id,
-                    semester_id=semester_id,
-                    subject_id=subject_id,
+                    **scope,
                     title=title,
+                    isActive=True,
                     defaults={
-                        "prepared_by": str(request.user.id),
                         "total_planned_lectures": total_planned_lectures,
-                        "status": "DRAFT",
+                        "status": "PENDING",
                         "createdBy": str(request.user.id),
                         "isActive": True,
-                        "og_code":str(request.user.og_code),
                     },
                 )
 
@@ -2427,6 +2450,11 @@ class LessonPlanFilterList(GenericAPIView):
         og_code = str(request.user.og_code)
         ordering = ('createdAt', 'id') if request_data.get('sort') == 'oldest' else ('-createdAt', '-id')
         lesson_plan_objs = LessonPlan.objects.filter(isActive=True, og_code=og_code).order_by(*ordering)
+        if is_portal_admin(request.user):
+            if request_data.get("faculty_id"):
+                lesson_plan_objs = lesson_plan_objs.filter(prepared_by=request_data["faculty_id"])
+        else:
+            lesson_plan_objs = lesson_plan_objs.filter(prepared_by=str(request.user.id))
 
         academic_year_id = request_data.get("academic_year_id")
         course_id = request_data.get("course_id")
@@ -2491,6 +2519,15 @@ class LessonPlanFilterList(GenericAPIView):
 
     def _serialize_lesson_plans(self, lesson_plan_objs):
         lesson_plan_objs = list(lesson_plan_objs)
+        faculty_ids = set()
+        for plan in lesson_plan_objs:
+            try:
+                faculty_ids.add(UUID(plan.prepared_by))
+            except (TypeError, ValueError):
+                continue
+        faculty_names = {(str(user.id), user.og_code): person_name(user) for user in UserAdmin.objects.filter(
+            pk__in=faculty_ids, og_code__in={plan.og_code for plan in lesson_plan_objs},
+        )}
 
         academic_year_ids = {
             obj.academic_year_id for obj in lesson_plan_objs if obj.academic_year_id
@@ -2599,6 +2636,7 @@ class LessonPlanFilterList(GenericAPIView):
                 "planned_start_date": summary['start_date'].isoformat() if summary.get('start_date') else None,
                 "planned_end_date": summary['end_date'].isoformat() if summary.get('end_date') else None,
                 "prepared_by": obj.prepared_by,
+                "faculty_name": faculty_names.get((obj.prepared_by, obj.og_code), ""),
                 "approved_by": obj.approved_by,
                 "objectives": obj.objectives,
                 "references": obj.references,
@@ -2637,10 +2675,13 @@ class GetLessonPlanDetails(GenericAPIView):
                 "data": [],
             })
 
-        lesson_plan_obj = LessonPlan.objects.filter(
+        plans = LessonPlan.objects.filter(
             id=lesson_plan_id,
             isActive=True,og_code=str(request.user.og_code),
-        ).first()
+        )
+        if not is_portal_admin(request.user):
+            plans = plans.filter(prepared_by=str(request.user.id))
+        lesson_plan_obj = plans.first()
 
         if lesson_plan_obj is None:
             return self._respond(encryped_header, {
@@ -2765,10 +2806,13 @@ class DeleteLessonPlan(GenericAPIView):
                 "data": [],
             })
 
-        lesson_plan_obj = LessonPlan.objects.filter(
+        plans = LessonPlan.objects.filter(
             id=lesson_plan_id,
             isActive=True,og_code=str(request.user.og_code),
-        ).first()
+        )
+        if not is_portal_admin(request.user):
+            plans = plans.filter(prepared_by=str(request.user.id))
+        lesson_plan_obj = plans.first()
 
         if lesson_plan_obj is None:
             return self._respond(encryped_header, {
@@ -2778,6 +2822,13 @@ class DeleteLessonPlan(GenericAPIView):
             })
 
         with transaction.atomic():
+            lesson_plan_obj = plans.select_for_update().first()
+            if lesson_plan_obj is None or LessonPlanExecution.objects.filter(
+                lesson_plan_id=lesson_plan_id, isActive=True, og_code=request.user.og_code,
+            ).exists():
+                return self._respond(encryped_header, {
+                    "n": 0, "msg": "A lesson plan with recorded lectures cannot be removed.", "data": [],
+                })
             lesson_plan_obj.isActive = False
             lesson_plan_obj.updatedBy = str(request.user.id)
             lesson_plan_obj.save()

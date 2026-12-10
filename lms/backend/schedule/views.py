@@ -1,4 +1,5 @@
 import uuid
+from collections import defaultdict
 from django.db import transaction
 from django.shortcuts import render
 from rest_framework.response import Response
@@ -8,6 +9,7 @@ from .serializers import *
 from lms.settings import *
 from django.contrib.auth.hashers import make_password,check_password
 from adminauth.jwt import *
+from adminauth.portal import is_portal_admin, person_name
 from helpers.validations import *
 from rest_framework import permissions
 from course.models import *
@@ -15,7 +17,8 @@ from course.serializers import SubjectSerializer
 from master.models import ClassGroup, AcademicYear, Department, Semester
 from master.serializers import ClassGroupSerializer
 # Create your views here.
-from django.db.models import Q, Count
+from django.db.models import CharField, Count, OuterRef, Q, Subquery
+from django.db.models.functions import Cast
 from django.core.exceptions import ValidationError
 from candidate.models import *
 from candidate.serializers import *
@@ -2300,19 +2303,17 @@ class ClassListByCourse(GenericAPIView):
             isActive=True,og_code=str(request.user.og_code)
         )
 
-        semester_id = request_data.get(
-            'semester_id'
-        )
-
-        if semester_id is not None and semester_id != "":
-            class_group_obj = class_group_obj.filter(
-                semester_ids__contains=[int(semester_id)]
-            )
-
-        class_group_obj = class_group_obj.order_by(
-            'class_name',
-            'division'
-        )
+        semester_id = request_data.get("semester_id")
+        class_group_obj = class_group_obj.order_by("class_name", "division")
+        if semester_id not in (None, ""):
+            try:
+                semester_id = str(int(semester_id))
+            except (TypeError, ValueError):
+                return self._respond({"n": 0, "msg": "Semester ID must be an integer.", "data": []}, encrypted_header)
+            class_group_obj = [
+                group for group in class_group_obj
+                if semester_id in {str(value) for value in (group.semester_ids or [])}
+            ]
 
         serializer = ClassGroupSerializer(
             class_group_obj,
@@ -2558,139 +2559,113 @@ class TemplateSlotEdit(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
+    @transaction.atomic
     def post(self, request):
-        encrypted_header = ""
-        if 'encrypted' in request.headers.keys():
-            encrypted_header = request.headers.get('encrypted')
-
         request_data, error_response = handle_request_body(request)
         if error_response:
             return error_response
-        slot_id = request_data.get('slot_id')
-        if slot_id is None or slot_id == '':
-            
-            template_id = request_data.get('template_id')
-            lecture_day = request_data.get('lecture_day')
-            lecture_no = request_data.get('lecture_no')
-            slot_obj = TimetableSlot.objects.filter(
-                timetable_template_id=template_id,
-                day_of_week=lecture_day,
-                period_number=lecture_no
-             ).first()
-        else:
-            slot_obj = TimetableSlot.objects.filter(id=slot_id).first()
+        org = str(request.user.og_code)
 
+        def respond(n, msg, data=None):
+            result = {"n": n, "msg": msg, "data": data or []}
+            if request.headers.get("encrypted") == "1":
+                return Response(encrypt_data(json.dumps(result)))
+            return Response(result)
 
-        if slot_obj is None:
-            response_ = {
-                "n": 0,
-                "msg": "Lecture not found for this template",
-                "data": []
-            }
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
-            else:
-                return Response(response_, status=200)
-
-
-
-        template_id = slot_obj.timetable_template_id
-        lecture_day = slot_obj.day_of_week
-        lecture_no = slot_obj.period_number
-
-        msg = ''
-        validation_status = True
-
-        if template_id in (None, ''):
-            msg = 'template_id is required'
-            validation_status = False
-        if lecture_day in (None, ''):
-            msg = 'lecture_day is required'
-            validation_status = False
-        if lecture_no in (None, ''):
-            msg = 'lecture_no is required'
-            validation_status = False
-
+        slots = TimetableSlot.objects.select_for_update().filter(isActive=True, og_code=org)
         try:
-            lecture_day = int(lecture_day)
-            lecture_no = int(lecture_no)
-        except (TypeError, ValueError):
-            msg = 'lecture_day and lecture_no must be integers'
-            validation_status = False
-
-        if validation_status and not (0 <= lecture_day <= 6):
-            msg = 'lecture_day must be between 0 and 6'
-            validation_status = False
-
-        if validation_status and lecture_no < 1:
-            msg = 'lecture_no must be a positive integer'
-            validation_status = False
-
-        if not validation_status:
-            response_ = {
-                "n": 0,
-                "msg": msg,
-                "data": []
-            }
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
+            if request_data.get("slot_id"):
+                slot = slots.filter(pk=int(request_data["slot_id"])).first()
             else:
-                return Response(response_, status=200)
+                slot = slots.filter(
+                    timetable_template_id=int(request_data.get("template_id")),
+                    day_of_week=int(request_data.get("lecture_day")),
+                    period_number=int(request_data.get("lecture_no")),
+                ).first()
+        except (TypeError, ValueError, OverflowError):
+            return respond(0, "Enter a valid timetable slot.")
+        if slot is None:
+            return respond(0, "Timetable slot not found.")
 
-        if not TimetableTemplate.objects.filter(id=template_id, isActive=True).exists():
-            response_ = {
-                "n": 0,
-                "msg": "Template not found",
-                "data": []
-            }
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
-            else:
-                return Response(response_, status=200)
+        template = TimetableTemplate.objects.filter(pk=slot.timetable_template_id, og_code=org, isActive=True).first()
+        if template is None:
+            return respond(0, "Timetable template not found.")
+
+        start = slot.start_time if "start_time" not in request_data else request_data["start_time"]
+        end = slot.end_time if "end_time" not in request_data else request_data["end_time"]
+        start_clock = optional_period_time(start)
+        end_clock = optional_period_time(end)
+        if start_clock is None or end_clock is None or start_clock >= end_clock:
+            return respond(0, "End time must be after start time.")
+
+        subject = str(request_data.get("subject_id", slot.subject_id) or "").strip()
+        faculty = str(request_data.get("faculty_id", slot.faculty_id) or "").strip()
+        entry_for = str(request_data.get("entry_for") or slot.entry_for or "lecture").strip().lower()
+        lecture_type = str(request_data.get("lecture_type") or slot.lecture_type or "THEORY").strip().upper()
+        room = str(request_data.get("room_number", slot.room_number) or "").strip()
+        if len(room) > 50 or len(lecture_type) > 30 or len(entry_for) > 50:
+            return respond(0, "Room and lecture labels must fit the timetable fields.")
+        if subject and (not subject.isascii() or not subject.isdigit() or len(subject) > 18):
+            return respond(0, "Select a valid subject.")
+        if subject and not Subject.objects.filter(pk=int(subject), og_code=org, isActive=True).exists():
+            return respond(0, "Subject not found.")
+        if faculty and not subject:
+            return respond(0, "Select a subject before assigning faculty.")
+        if faculty:
+            try:
+                faculty = str(uuid.UUID(faculty))
+            except ValueError:
+                return respond(0, "Select a valid faculty member.")
+            assigned = FacultyCourseAllocation.objects.filter(
+                Q(semester_id=template.semester_id) | Q(semester_id__isnull=True),
+                faculty_id=faculty, academic_year_id=template.academic_year_id, course_id=template.course_id,
+                subject_id=int(subject), isActive=True, og_code=org,
+            ).exists()
+            if not assigned:
+                return respond(0, "Allocate this subject to the faculty member before assigning the slot.")
+            member = UserAdmin.objects.select_for_update().filter(pk=faculty, og_code=org, role=5, isActive=True, deactivate=False).first()
+            if member is None:
+                return respond(0, "Active faculty member not found.")
+            if faculty_has_slot_conflict(template, slot, faculty, start_clock, end_clock):
+                return respond(0, "This faculty member already has an overlapping timetable slot.")
+
+        saved = LectureEntry.objects.filter(timetable_slot_id=slot.id, isActive=True, og_code=org).exists()
+        if saved and (
+            subject != (slot.subject_id or "") or faculty != (slot.faculty_id or "")
+            or start_clock != optional_period_time(slot.start_time) or end_clock != optional_period_time(slot.end_time)
+            or lecture_type != slot.lecture_type.upper() or entry_for != str(slot.entry_for or "lecture").lower()
+        ):
+            return respond(0, "Lectures have been recorded for this slot. Use a separate timetable template for changes.")
+
+        slot.start_time = start_clock.strftime("%H:%M")
+        slot.end_time = end_clock.strftime("%H:%M")
+        slot.subject_id, slot.faculty_id = subject or None, faculty
+        slot.room_number, slot.entry_for, slot.lecture_type = room, entry_for, lecture_type
+        slot.updatedAt = timezone.now()
+        slot.updatedBy = str(request.user.id)
+        slot.save()
+        return respond(1, "Template lecture updated successfully", {
+            **TimetableSlotSerializer(slot).data,
+            "template_id": template.id, "lecture_day": slot.day_of_week, "lecture_no": slot.period_number,
+        })
 
 
+def faculty_has_slot_conflict(template, slot, faculty_id, start, end):
+    overlapping_templates = TimetableTemplate.objects.filter(isActive=True, og_code=template.og_code)
+    if template.effective_from:
+        overlapping_templates = overlapping_templates.filter(Q(effective_to__isnull=True) | Q(effective_to__gte=template.effective_from))
+    if template.effective_to:
+        overlapping_templates = overlapping_templates.filter(Q(effective_from__isnull=True) | Q(effective_from__lte=template.effective_to))
 
-        editable_fields = ['start_time', 'end_time', 'subject_id', 'faculty_id', 'room_number', 'entry_for', 'lecture_type']
-        for field in editable_fields:
-            if field in request_data and request_data[field] not in (None, ''):
-                setattr(slot_obj, field, request_data[field])
-
-        slot_obj.updatedAt = timezone.now()
-        if request.user:
-            slot_obj.updatedBy = str(request.user.id)
-        slot_obj.save()
-
-        response_ = {
-            "n": 1,
-            "msg": "Template lecture updated successfully",
-            "data": {
-                "id": slot_obj.id,
-                "template_id": slot_obj.timetable_template_id,
-                "lecture_day": slot_obj.day_of_week,
-                "lecture_no": slot_obj.period_number,
-                "start_time": slot_obj.start_time,
-                "end_time": slot_obj.end_time,
-                "subject_id": slot_obj.subject_id,
-                "faculty_id": slot_obj.faculty_id,
-                "room_number": slot_obj.room_number,
-                "entry_for": slot_obj.entry_for,
-                "lecture_type": slot_obj.lecture_type
-            }
-        }
-
-        if encrypted_header == "1":
-            data_to_serialize = convert_decimals_to_float(response_)
-            encdata = encrypt_data(json.dumps(data_to_serialize))
-            return Response(encdata, status=200)
-        else:
-            return Response(response_, status=200)
-
+    existing_slots = TimetableSlot.objects.filter(
+        timetable_template_id__in=overlapping_templates.values("id"), day_of_week=slot.day_of_week,
+        faculty_id=faculty_id, isActive=True, og_code=template.og_code,
+    ).exclude(pk=slot.pk)
+    for other_start, other_end in existing_slots.values_list("start_time", "end_time"):
+        other_start, other_end = optional_period_time(other_start), optional_period_time(other_end)
+        if other_start and other_end and other_start < end and start < other_end:
+            return True
+    return False
 
 
 class TemplateSlotDetails(GenericAPIView):
@@ -2963,23 +2938,21 @@ class TimetableTimeTableByFilters(GenericAPIView):
         class_id = request_data.get('class_id')
         course_id = request_data.get('course_id')
 
-        template_queryset = TimetableTemplate.objects.filter(isActive=True)
+        template_queryset = TimetableTemplate.objects.filter(isActive=True, og_code=str(request.user.og_code))
+        if course_id not in (None, ''):
+            template_queryset = template_queryset.filter(course_id=course_id)
 
         if template_id not in (None, ''):
             template_queryset = template_queryset.filter(id=template_id)
         if academic_year_id not in (None, ''):
             template_queryset = template_queryset.filter(academic_year_id=academic_year_id)
         if semester_id not in (None, ''):
-            class_qs = ClassGroup.objects.filter(semester_ids__contains=[int(semester_id)], isActive=True)
-            if not class_qs.exists():
-                try:
-                    resolved_sem = Semester.objects.filter(semester_number=int(semester_id), isActive=True).first()
-                    if resolved_sem is not None and int(semester_id) != resolved_sem.id:
-                        class_qs = ClassGroup.objects.filter(semester_ids__contains=[resolved_sem.id], isActive=True)
-                except (TypeError, ValueError):
-                    pass
-            class_group_ids = class_qs.values_list('id', flat=True)
-            template_queryset = template_queryset.filter(class_group_id__in=list(class_group_ids))
+            try:
+                semester_id = int(semester_id)
+            except (TypeError, ValueError):
+                result = {"n": 0, "msg": "Semester ID must be an integer.", "data": []}
+                return Response(encrypt_data(json.dumps(result)) if encrypted_header == "1" else result)
+            template_queryset = template_queryset.filter(semester_id=semester_id)
         if class_id not in (None, ''):
             template_queryset = template_queryset.filter(class_group_id=class_id)
 
@@ -3006,10 +2979,7 @@ class TimetableTimeTableByFilters(GenericAPIView):
                 isActive=True
             )
         }
-        semester_ids_all = set()
-        for cg in class_group_map.values():
-            for sid in (cg.semester_ids or []):
-                semester_ids_all.add(int(sid))
+        semester_ids_all = {template.semester_id for template in templates}
         semester_map = {
             s.id: s
             for s in Semester.objects.filter(
@@ -3027,18 +2997,16 @@ class TimetableTimeTableByFilters(GenericAPIView):
 
         slots_qs = TimetableSlot.objects.filter(
             timetable_template_id__in=[t.id for t in templates],
-            isActive=True
+            isActive=True, og_code=str(request.user.og_code)
         ).order_by('day_of_week', 'period_number')
-        if course_id not in (None, ''):
-            slots_qs = slots_qs.filter(course_id=course_id)
 
         slot_list = list(slots_qs)
 
-        course_map = {
-            c.id: c
-            for c in Course.objects.filter(
-                id__in={s.subject_id for s in slot_list},
-                isActive=True
+        subject_map = {
+            str(subject.id): subject.subject_name
+            for subject in Subject.objects.filter(
+                id__in={int(slot.subject_id) for slot in slot_list if str(slot.subject_id).isdigit()},
+                isActive=True, og_code=str(request.user.og_code),
             )
         }
 
@@ -3054,7 +3022,7 @@ class TimetableTimeTableByFilters(GenericAPIView):
 
         user_map = {
             str(u.id): u
-            for u in UserAdmin.objects.filter(id__in=faculty_ids, isActive=True)
+            for u in UserAdmin.objects.filter(id__in=faculty_ids, isActive=True, og_code=str(request.user.og_code))
         }
 
         def faculty_name(faculty_id):
@@ -3073,11 +3041,8 @@ class TimetableTimeTableByFilters(GenericAPIView):
 
         for template_obj in templates:
             class_group = class_group_map.get(template_obj.class_group_id)
-            semester_obj = None
-            semester_id = None
-            if class_group is not None and class_group.semester_ids:
-                semester_id = int(class_group.semester_ids[0])
-                semester_obj = semester_map.get(semester_id)
+            semester_id = template_obj.semester_id
+            semester_obj = semester_map.get(semester_id)
             year_obj = year_map.get(template_obj.academic_year_id)
 
             template_slots = slots_by_template.get(template_obj.id, [])
@@ -3088,15 +3053,14 @@ class TimetableTimeTableByFilters(GenericAPIView):
                 if day_index not in slots_by_day:
                     slots_by_day[day_index] = []
 
-                course_obj = course_map.get(slot.course_id)
-
                 slots_by_day[day_index].append({
                     "id": slot.id,
                     "period_number": slot.period_number,
                     "start_time": slot.start_time,
                     "end_time": slot.end_time,
-                    "course_id": slot.course_id,
-                    "course_name": course_obj.course_name if course_obj else "",
+                    "course_id": template_obj.course_id,
+                    "subject_id": slot.subject_id,
+                    "subject_name": subject_map.get(slot.subject_id, ""),
                     "faculty_id": slot.faculty_id,
                     "faculty_name": faculty_name(slot.faculty_id),
                     "entry_for": slot.entry_for,
@@ -3165,7 +3129,7 @@ class TemplateDetails(GenericAPIView):
                 return Response(encdata, status=200)
             return Response(response_, status=200)
 
-        template_obj = TimetableTemplate.objects.filter(id=template_id, isActive=True).first()
+        template_obj = TimetableTemplate.objects.filter(id=template_id, isActive=True, og_code=str(request.user.og_code)).first()
         if template_obj is None:
             response_ = {"n": 0, "msg": "Template not found", "data": []}
             if encrypted_header == "1":
@@ -3174,10 +3138,8 @@ class TemplateDetails(GenericAPIView):
                 return Response(encdata, status=200)
             return Response(response_, status=200)
 
-        class_group = ClassGroup.objects.filter(id=template_obj.class_group_id, isActive=True).first()
-        class_semester_id = None
-        if class_group is not None and class_group.semester_ids:
-            class_semester_id = class_group.semester_ids[0]
+        class_group = ClassGroup.objects.filter(id=template_obj.class_group_id, isActive=True, og_code=template_obj.og_code).first()
+        class_semester_id = template_obj.semester_id
         semester_obj = None
         if class_semester_id is not None:
             semester_obj = Semester.objects.filter(id=class_semester_id, isActive=True).first()
@@ -3196,7 +3158,7 @@ class TemplateDetails(GenericAPIView):
             class_name = " ".join(part for part in [class_group.class_name, class_group.division] if part).strip()
 
 
-        slots_qs = TimetableSlot.objects.filter(timetable_template_id=template_obj.id, isActive=True).order_by('day_of_week', 'period_number')
+        slots_qs = TimetableSlot.objects.filter(timetable_template_id=template_obj.id, isActive=True, og_code=template_obj.og_code).order_by('day_of_week', 'period_number')
         day_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
         day_map = {idx: [] for idx in range(7)}
 
@@ -3248,7 +3210,7 @@ class TemplateDetails(GenericAPIView):
 
         user_map = {
             str(u.id): u
-            for u in UserAdmin.objects.filter(id__in=faculty_ids, isActive=True)
+            for u in UserAdmin.objects.filter(id__in=faculty_ids, isActive=True, og_code=template_obj.og_code)
         }
 
         for slot in slot_list:
@@ -3295,6 +3257,8 @@ class TemplateDetails(GenericAPIView):
                 "course_id": template_obj.course_id,
                 "course_name": course_name,
                 "total_lectures": len(slot_list),
+                "effective_from": template_obj.effective_from.isoformat() if template_obj.effective_from else None,
+                "effective_to": template_obj.effective_to.isoformat() if template_obj.effective_to else None,
                 "slots": slots_data,
             }
         }
@@ -3328,7 +3292,7 @@ class TemplateDelete(GenericAPIView):
                 return Response(encdata, status=200)
             return Response(response_, status=200)
 
-        template_obj = TimetableTemplate.objects.filter(id=template_id, isActive=True).first()
+        template_obj = TimetableTemplate.objects.filter(id=template_id, isActive=True, og_code=str(request.user.og_code)).first()
         if template_obj is None:
             response_ = {"n": 0, "msg": "Template not found", "data": []}
             if encrypted_header == "1":
@@ -3336,10 +3300,20 @@ class TemplateDelete(GenericAPIView):
                 encdata = encrypt_data(json.dumps(data_to_serialize))
                 return Response(encdata, status=200)
             return Response(response_, status=200)
+        if LectureEntry.objects.filter(
+            timetable_slot_id__in=TimetableSlot.objects.filter(
+                timetable_template_id=template_obj.id, og_code=template_obj.og_code
+            ).values("id"),
+            isActive=True, og_code=template_obj.og_code,
+        ).exists():
+            result = {"n": 0, "msg": "This template has recorded lectures and cannot be removed.", "data": []}
+            if encrypted_header == "1":
+                return Response(encrypt_data(json.dumps(result)))
+            return Response(result)
         template_obj.isActive=False
         template_obj.save()
 
-        slots_qs = TimetableSlot.objects.filter(timetable_template_id=template_obj.id, isActive=True).order_by('day_of_week', 'period_number').update(isActive=False)
+        slots_qs = TimetableSlot.objects.filter(timetable_template_id=template_obj.id, isActive=True, og_code=template_obj.og_code).order_by('day_of_week', 'period_number').update(isActive=False)
 
         response_ = {
             "n": 1,
@@ -3360,6 +3334,44 @@ class TemplateDelete(GenericAPIView):
         return Response(response_, status=200)
 
 
+class TemplateValidityInput(serializers.Serializer):
+    template_id = serializers.IntegerField(min_value=1)
+    effective_from = serializers.DateField(allow_null=True)
+    effective_to = serializers.DateField(allow_null=True)
+
+
+class TemplateValidity(GenericAPIView):
+    authentication_classes = [UserAdminJWTAuthentication]
+    permission_classes = (permissions.IsAuthenticated,)
+
+    @transaction.atomic
+    def post(self, request):
+        fields = TemplateValidityInput(data=request.data)
+        fields.is_valid(raise_exception=True)
+        values = fields.validated_data
+        start, end = values["effective_from"], values["effective_to"]
+        if start and end and start > end:
+            return Response({"n": 0, "msg": "End date must be on or after the start date."}, status=400)
+        template = TimetableTemplate.objects.select_for_update().filter(
+            id=values["template_id"], og_code=request.user.og_code, isActive=True,
+        ).first()
+        if template is None:
+            return Response({"n": 0, "msg": "Timetable template not found."}, status=404)
+        slots = TimetableSlot.objects.filter(timetable_template_id=template.id, isActive=True, og_code=template.og_code)
+        entries = LectureEntry.objects.filter(timetable_slot_id__in=slots.values("pk"), og_code=template.og_code, isActive=True)
+        if (start and entries.filter(lecture_date__lt=start).exists()) or (end and entries.filter(lecture_date__gt=end).exists()):
+            return Response({"n": 0, "msg": "The validity dates must still include all recorded lectures."}, status=400)
+        template.effective_from, template.effective_to = start, end
+        for slot in slots.exclude(faculty_id=""):
+            slot_start, slot_end = optional_period_time(slot.start_time), optional_period_time(slot.end_time)
+            if slot_start and slot_end and faculty_has_slot_conflict(template, slot, slot.faculty_id, slot_start, slot_end):
+                return Response({"n": 0, "msg": "The new dates would create overlapping faculty lectures."}, status=400)
+        template.updatedAt = timezone.now()
+        template.updatedBy = str(request.user.id)
+        template.save(update_fields=["effective_from", "effective_to", "updatedAt", "updatedBy"])
+        return Response({"n": 1, "msg": "Timetable validity saved."})
+
+
 def parse_period_time(value):
     """Parse a time string (24h 'HH:MM' or 12h 'hh:mm AM/PM') into datetime.time."""
     value = str(value or "").strip()
@@ -3369,6 +3381,13 @@ def parse_period_time(value):
         except ValueError:
             continue
     raise ValueError("Invalid time format")
+
+
+def optional_period_time(value):
+    try:
+        return parse_period_time(value)
+    except ValueError:
+        return None
 
 
 def build_period_times(start_time_str, duration_minutes, count):
@@ -3383,271 +3402,122 @@ def build_period_times(start_time_str, duration_minutes, count):
 
 
 class AddTemplate(GenericAPIView):
-    """
-    Create a timetable template and auto-generate its weekly slot grid.
+    """Create a scoped timetable and its weekly slot grid in one transaction."""
 
-    POST /api/schedule/add-template
-
-    Request Body:
-    {
-        "template_name": "Regular Week 1",   # Required
-        "academic_year": 1,                  # Required (academic year id)
-        "semester": 6,                       # Required (semester id)
-        "subject": 11                        # Required (subject id)
-    }
-
-    Semester -> ClassGroup(s): the class(es) whose semester_ids contain the
-    semester are resolved automatically and a default weekly grid is generated
-    for the first matching class (Mon-Fri, 7 periods, 09:00 start, 60 min).
-
-    Response:
-    {
-        "n": 1,
-        "msg": "Template created successfully",
-        "data": { ...template metadata, "course_id": subject, "slots_count": N, "slots": [...] }
-    }
-    """
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
+    @transaction.atomic
     def post(self, request):
-        encrypted_header = ""
-        if 'encrypted' in request.headers.keys():
-            encrypted_header = request.headers.get('encrypted')
-
         request_data, error_response = handle_request_body(request)
         if error_response:
             return error_response
 
-        template_name = request_data.get('template_name')
-        academic_year_id = request_data.get('academic_year') or request_data.get('academic_year_id')
-        semester_id = request_data.get('semester') or request_data.get('semester_id') or request_data.get('semester_id')
-        class_group_id = request_data.get('class_groupid') or request_data.get('class_group_id')
-        course_id = request_data.get('courseid') or request_data.get('course_id')
+        def respond(n, msg, data=None):
+            payload = {"n": n, "msg": msg, "data": [] if data is None else data}
+            if request.headers.get("encrypted") == "1":
+                return Response(encrypt_data(json.dumps(payload)))
+            return Response(payload)
 
-        msg = ""
-        validation_status = True
-
-        if template_name in (None, ''):
-            msg = 'template_name is required'
-            validation_status = False
-        elif academic_year_id in (None, ''):
-            msg = 'academic_year is required'
-            validation_status = False
-        elif course_id in (None, ''):
-            msg = 'course is required'
-            validation_status = False
-        elif class_group_id in (None, ''):
-            msg = 'class_group_id is required'
-            validation_status = False
-        elif semester_id in (None, ''):
-            msg = 'semester is required'
-            validation_status = False
-
-
-        if not validation_status:
-            response_ = {"n": 0, "msg": msg, "data": []}
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
-            return Response(response_, status=200)
-
-
-        academic_obj=AcademicYear.objects.filter(id=academic_year_id, isActive=True,og_code=str(request.user.og_code)).first()
-        if not academic_obj:
-            response_ = {"n": 0, "msg": "Academic year not found", "data": []}
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
-            return Response(response_, status=200)
-
-
-        course_obj=Course.objects.filter(id=course_id, isActive=True,og_code=str(request.user.og_code)).first()
-        if not course_obj:
-            response_ = {"n": 0, "msg": "Course obj not found", "data": []}
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
-            return Response(response_, status=200)
-
-
-        course_classes_obj=CourseClass.objects.filter(course_id=course_id,class_id=class_group_id, isActive=True,og_code=str(request.user.og_code)).first()
-        if not course_classes_obj:
-
-            response_ = {"n": 0, "msg": "Class not availble for this course", "data": []}
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
-            return Response(response_, status=200)
-        else:
-            class_obj=ClassGroup.objects.filter(id=class_group_id,isActive=True,og_code=str(request.user.og_code)).first()
-            if class_obj is None:
-                response_ = {"n": 0, "msg": "Class obj not found", "data": []}
-                if encrypted_header == "1":
-                    data_to_serialize = convert_decimals_to_float(response_)
-                    encdata = encrypt_data(json.dumps(data_to_serialize))
-                    return Response(encdata, status=200)
-                return Response(response_, status=200)
-
-
-
-
-
-
-        try:
-            semester_id = int(semester_id)
-        except (TypeError, ValueError):
-            response_ = {"n": 0, "msg": "semester must be an integer", "data": []}
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
-            return Response(response_, status=200)
-
-        
-
-        semester_obj = Semester.objects.filter(id=semester_id, isActive=True).first()
-        if semester_obj is None:
-            resolved = Semester.objects.filter(semester_number=semester_id, isActive=True).first()
-            if resolved is not None and resolved.id != semester_id:
-                semester_obj = resolved
-
-
-        if semester_obj is None:
-            response_ = {"n": 0, "msg": "Semester not found", "data": []}
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
-            return Response(response_, status=200)
-
-
-
-
-
-        class_group = ClassGroup.objects.filter(
-            id=class_group_id,
-            semester_ids__contains=[semester_obj.id],
-            isActive=True,
-        ).order_by('id').first()
-        if class_group is None:
-            response_ = {"n": 0, "msg": "No class found for this semester", "data": []}
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
-            return Response(response_, status=200)
-
-        existing = TimetableTemplate.objects.filter(
-            academic_year_id=academic_year_id,
-            class_group_id=class_group.id,
-            course_id=course_id,
-            semester_id=semester_id,
-            template_name=template_name,
-            isActive=True,og_code=str(request.user.og_code)
-        ).first()
-        if existing is not None:
-            response_ = {"n": 0, "msg": "A template with this name already exists for this class and semester", "data": []}
-            if encrypted_header == "1":
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata, status=200)
-            return Response(response_, status=200)
-
-        periods_per_day = 7
-        days = [0, 1, 2, 3, 4,5]
-        start_time = "09:00"
-        period_duration_minutes = 60
-
-        effective_from_date = academic_obj.start_date if academic_obj and getattr(academic_obj, 'start_date', None) else None
-        effective_to_date = academic_obj.end_date if academic_obj and getattr(academic_obj, 'end_date', None) else None
-        if effective_from_date is None:
-            effective_from_date = date.today()
-
-        try:
-            period_times = build_period_times(start_time, period_duration_minutes, periods_per_day)
-        except ValueError:
-            period_times = None
-
-        template_obj = TimetableTemplate.objects.create(
-            academic_year_id=academic_year_id,
-            class_group_id=class_group.id,
-            course_id=course_obj.id,
-            semester_id=semester_id,
-            template_name=template_name,
-            effective_from=effective_from_date,
-            effective_to=effective_to_date,
-            is_published=False,
-            isActive=True,
-            created_by=str(request.user.id) if request.user else "admin",
-            createdBy=str(request.user.id) if request.user else "admin",
-            og_code=str(request.user.og_code)
-        )
-
-        slot_objs = []
-        if period_times:
-            for day in days:
-                for i in range(periods_per_day):
-                    start_time_str, end_time_str = period_times[i]
-                    slot_objs.append(
-                        TimetableSlot(
-                            timetable_template_id=template_obj.id,
-                            day_of_week=day,
-                            period_number=i + 1,
-                            start_time=start_time_str,
-                            end_time=end_time_str,
-                            subject_id="",
-                            faculty_id="",
-                            room_number="",
-                            entry_for="lecture",
-                            lecture_type="THEORY",
-                            isActive=True,
-                            og_code=str(request.user.og_code)
-                        )
-                    )
-
-        TimetableSlot.objects.bulk_create(slot_objs)
-
-        slots_data = [{
-            "id": slot.id,
-            "day_of_week": slot.day_of_week,
-            "period_number": slot.period_number,
-            "start_time": slot.start_time,
-            "end_time": slot.end_time,
-            "subject_id": slot.subject_id,
-        } for slot in slot_objs]
-
-        response_ = {
-            "n": 1,
-            "msg": "Template created successfully",
-            "data": {
-                "template_id": template_obj.id,
-                "template_name": template_obj.template_name,
-                "academic_year_id": template_obj.academic_year_id,
-                "semester_id": semester_obj.id,
-                "semester_name": semester_obj.semester_name,
-                "class_group_id": template_obj.class_group_id,
-                "class_name": f"{class_group.class_name} {class_group.division or ''}".strip(),
-                "course_id": course_id,
-                "course_name": "",
-                "effective_from": template_obj.effective_from.isoformat() if template_obj.effective_from else None,
-                "effective_to": template_obj.effective_to.isoformat() if template_obj.effective_to else None,
-                "slots_count": len(slot_objs),
-                "slots": slots_data,
-            },
+        name = str(request_data.get("template_name") or "").strip()
+        if not name or len(name) > 150:
+            return respond(0, "template_name is required and must not exceed 150 characters")
+        ids = {}
+        aliases = {
+            "academic_year_id": "academic_year", "course_id": "courseid",
+            "class_group_id": "class_groupid", "semester_id": "semester",
         }
+        for field, alias in aliases.items():
+            raw = request_data.get(field) or request_data.get(alias)
+            if raw in (None, ""):
+                return respond(0, f"{field} is required")
+            if not str(raw).isascii() or not str(raw).isdigit() or len(str(raw)) > 18 or int(raw) < 1:
+                return respond(0, f"{field} must be a positive integer")
+            ids[field] = int(raw)
 
-        if encrypted_header == "1":
-            data_to_serialize = convert_decimals_to_float(response_)
-            encdata = encrypt_data(json.dumps(data_to_serialize))
-            return Response(encdata, status=200)
-        return Response(response_, status=200)
+        org = str(request.user.og_code)
+        academic = AcademicYear.objects.filter(pk=ids["academic_year_id"], og_code=org, isActive=True).first()
+        if academic is None:
+            return respond(0, "Academic year not found")
+        course = Course.objects.filter(pk=ids["course_id"], og_code=org, isActive=True).first()
+        if course is None:
+            return respond(0, "Course not found")
+        group = ClassGroup.objects.select_for_update().filter(pk=ids["class_group_id"], og_code=org, isActive=True).first()
+        if group is None:
+            return respond(0, "Class not found")
+        if not CourseClass.objects.filter(course_id=course.id, class_id=group.id, og_code=org, isActive=True).exists():
+            return respond(0, "Class not available for this course")
+        semester = Semester.objects.filter(pk=ids["semester_id"], isActive=True).first()
+        if semester is None:
+            return respond(0, "Semester not found")
+        if str(semester.id) not in {str(value) for value in (group.semester_ids or [])}:
+            return respond(0, "No class found for this semester")
 
+        dates = {}
+        for field, default in (
+            ("effective_from", academic.start_date or timezone.localdate()),
+            ("effective_to", academic.end_date),
+        ):
+            raw = request_data.get(field)
+            try:
+                dates[field] = date.fromisoformat(raw) if raw not in (None, "") else default
+            except (TypeError, ValueError):
+                return respond(0, f"{field} must be a valid date (YYYY-MM-DD)")
+        if dates["effective_to"] and dates["effective_to"] < dates["effective_from"]:
+            return respond(0, "effective_to cannot be before effective_from")
 
+        ranges = {
+            "periods_per_day": (7, 96), "period_duration_minutes": (60, 1440),
+        }
+        limits = {}
+        for field, (default, maximum) in ranges.items():
+            raw = request_data.get(field, default)
+            if not str(raw).isascii() or not str(raw).isdigit() or len(str(raw)) > 4:
+                return respond(0, f"{field} must be a positive integer")
+            if not 1 <= int(raw) <= maximum:
+                return respond(0, f"{field} must be at least 1" if int(raw) < 1 else f"{field} must be at most {maximum}")
+            limits[field] = int(raw)
+
+        days = request_data.get("days", [0, 1, 2, 3, 4, 5])
+        if not isinstance(days, list) or not days or any(type(day) is not int or not 0 <= day <= 6 for day in days):
+            return respond(0, "days must be between 0 and 6")
+        days = sorted(set(days))
+        start = optional_period_time(request_data.get("start_time", "09:00"))
+        if start is None:
+            return respond(0, "start_time must be a valid time (e.g. 09:00 or 09:00 AM)")
+        number = limits["periods_per_day"]
+        duration = limits["period_duration_minutes"]
+        if start.hour * 60 + start.minute + number * duration >= 1440:
+            return respond(0, "The final period must end before midnight")
+
+        scope = {**ids, "template_name": name, "og_code": org, "isActive": True}
+        if TimetableTemplate.objects.filter(**scope).exists():
+            return respond(0, "A template with this name already exists for this class and semester")
+
+        actor = str(request.user.id)
+        template = TimetableTemplate.objects.create(**scope, **dates, created_by=actor, createdBy=actor)
+        times = build_period_times(start.strftime("%H:%M"), duration, number)
+        slots = TimetableSlot.objects.bulk_create([
+            TimetableSlot(
+                timetable_template_id=template.id, day_of_week=day, period_number=period,
+                start_time=start_time, end_time=end_time, faculty_id="", room_number="", og_code=org,
+            )
+            for day in days
+            for period, (start_time, end_time) in enumerate(times, start=1)
+        ])
+        return respond(1, "Template created successfully", {
+            "template_id": template.id, "template_name": template.template_name,
+            "academic_year_id": academic.id, "semester_id": semester.id, "semester_name": semester.semester_name,
+            "class_group_id": group.id, "class_name": f"{group.class_name} {group.division or ''}".strip(),
+            "course_id": course.id, "course_name": course.course_name,
+            "effective_from": template.effective_from.isoformat(),
+            "effective_to": template.effective_to.isoformat() if template.effective_to else None,
+            "slots_count": len(slots),
+            "slots": [{
+                "id": slot.id, "day_of_week": slot.day_of_week, "period_number": slot.period_number,
+                "start_time": slot.start_time, "end_time": slot.end_time, "subject_id": slot.subject_id,
+            } for slot in slots],
+        })
 
 
 class AvailableFacultyListByTimeSlotSubject(GenericAPIView):
@@ -3742,37 +3612,24 @@ class AvailableFacultyListByTimeSlotSubject(GenericAPIView):
             academic_year_id=academic_year_id, isActive=True, og_code=str(request.user.og_code),
             course_id=course_id, subject_id=subject_id,
         ).values_list('faculty_id', flat=True))
-        print("faculty_ids",faculty_ids)
-
-        faculty_objs=UserAdmin.objects.filter(id__in=faculty_ids,isActive=True,og_code=str(request.user.og_code))
-
-        facultyser = UserAdminSerializer(faculty_objs,many=True)
-        for i in facultyser.data:
-            country_object = Country.objects.filter(id=i['country']).first()
-            if country_object is not None:
-                i['country_name'] = country_object.name
-            else:
-                i['country_name'] = ""
-
-
-            department_object = Department.objects.filter(id=i['department_id']).first()
-            if department_object is not None:
-                i['department_name'] = department_object.department_name
-            else:
-                i['department_name'] = ""
-
-
-            if i['specialization'] != "" and i['specialization'] is not None:
-                i['specialization'] = json.loads(i['specialization'])
-
-            if i['name'] == '' or i['name'] is None:
-                i['name']=i['first_name']+' '+i['last_name']
-
-
+        candidates = UserAdmin.objects.filter(
+            id__in=faculty_ids, role=5, isActive=True, deactivate=False, og_code=template_obj.og_code,
+        ).order_by("first_name", "last_name")
+        slot = None
+        if request_data.get("slot_id"):
+            slot = TimetableSlot.objects.filter(pk=request_data["slot_id"], timetable_template_id=template_obj.id,
+                                                og_code=template_obj.og_code, isActive=True).first()
+        start, end = optional_period_time(start_time), optional_period_time(end_time)
+        data = []
+        for candidate in candidates:
+            candidate_id = str(candidate.id)
+            if slot and start and end and start < end and faculty_has_slot_conflict(template_obj, slot, candidate_id, start, end):
+                continue
+            data.append({"id": candidate_id, "name": person_name(candidate)})
         response_={
                     "n": 1,
                     "msg": 'Faculty list found successfully',
-                    "data":facultyser.data                        
+                    "data": data,
                 }
         if encrypted_header == "1" :
             data_to_serialize = convert_decimals_to_float(response_)
@@ -4352,9 +4209,22 @@ class GetStidentsListForTheLecture(GenericAPIView):
 
         og_code = str(request.user.og_code)
         faculty_id = str(request.user.id)
+        register_entry = None
+        if request_data.get("register_scope") == "college":
+            if not is_portal_admin(request.user):
+                return Response({"n": 0, "msg": "Administrator access required."}, status=403)
+            entry_id = str(request_data.get("lecture_entry_id") or "")
+            if not entry_id.isascii() or not entry_id.isdigit() or len(entry_id) > 18:
+                return self._respond(request, 0, "A lecture register record is required.")
+            register_entry = LectureEntry.objects.filter(
+                pk=int(entry_id), lecture_status="COMPLETED", isActive=True, og_code=og_code,
+            ).first()
+            if register_entry is None:
+                return self._respond(request, 0, "Lecture register record not found.")
+            faculty_id = register_entry.faculty_id
 
-        timetable_slot_id = request_data.get("timetable_slot_id")
-        lecture_date = request_data.get("lecture_date")
+        timetable_slot_id = register_entry.timetable_slot_id if register_entry else request_data.get("timetable_slot_id")
+        lecture_date = register_entry.lecture_date.isoformat() if register_entry else request_data.get("lecture_date")
 
         if timetable_slot_id in (None, ""):
             return self._respond(
@@ -4387,21 +4257,20 @@ class GetStidentsListForTheLecture(GenericAPIView):
 
         slot = TimetableSlot.objects.filter(
             id=timetable_slot_id,
-            isActive=True,
             og_code=og_code,
         ).first()
 
-        if slot is None:
+        if slot is None or (not register_entry and not slot.isActive):
             return self._respond(
                 request, 0, "Timetable slot not found."
             )
 
-        if slot.faculty_id in (None, ""):
+        if not register_entry and slot.faculty_id in (None, ""):
             return self._respond(
                 request, 0, "This lecture is not assigned to anyone."
             )
 
-        if str(slot.faculty_id) != faculty_id:
+        if not register_entry and str(slot.faculty_id) != faculty_id:
             return self._respond(
                 request, 0, "This lecture is not assigned to you."
             )
@@ -4411,23 +4280,24 @@ class GetStidentsListForTheLecture(GenericAPIView):
                 request, 0, "Subject is not assigned to this lecture."
             )
 
-        template = TimetableTemplate.objects.filter(
-            id=slot.timetable_template_id,
-            isActive=True,
-            og_code=og_code,
-        ).first()
-
-        if template is None:
-            return self._respond(
-                request, 0, "Timetable template not found."
-            )
-
-        scope = {
-            "academic_year_id": template.academic_year_id,
-            "course_id": template.course_id,
-            "class_id": template.class_group_id,
-            "semester_id": template.semester_id,
-        }
+        if register_entry:
+            scope = {
+                field: getattr(register_entry, field)
+                for field in ("academic_year_id", "course_id", "class_id", "semester_id")
+            }
+            lecture_entry = register_entry
+        else:
+            template = TimetableTemplate.objects.filter(
+                id=slot.timetable_template_id, isActive=True, og_code=og_code,
+            ).first()
+            if template is None:
+                return self._respond(request, 0, "Timetable template not found.")
+            scope = {
+                "academic_year_id": template.academic_year_id,
+                "course_id": template.course_id,
+                "class_id": template.class_group_id,
+                "semester_id": template.semester_id,
+            }
 
         for field, value in scope.items():
             if value in (None, ""):
@@ -4435,14 +4305,11 @@ class GetStidentsListForTheLecture(GenericAPIView):
                     request, 0, f"{field} is required."
                 )
 
-        lecture_entry = LectureEntry.objects.filter(
-            **scope,
-            lecture_date=lecture_date,
-            faculty_id=faculty_id,
-            timetable_slot_id=slot.id,
-            isActive=True,
-            og_code=og_code,
-        ).first()
+        if not register_entry:
+            lecture_entry = LectureEntry.objects.filter(
+                **scope, lecture_date=lecture_date, faculty_id=faculty_id,
+                timetable_slot_id=slot.id, isActive=True, og_code=og_code,
+            ).first()
 
         if lecture_entry is None:
             return self._respond(
@@ -4537,6 +4404,11 @@ class ExecutedLectureFilterSerializer(serializers.Serializer):
     semester_id = serializers.IntegerField(required=False, min_value=1)
     subject_id = serializers.IntegerField(required=False, min_value=1)
     lecture_type = serializers.CharField(required=False, max_length=30)
+    search = serializers.CharField(required=False, max_length=150)
+    sort = serializers.ChoiceField(
+        choices=("newest", "oldest", "subject", "class"), default="newest"
+    )
+    faculty_id = serializers.UUIDField(required=False)
 
     def validate(self, values):
         from_date = values.get("from_date")
@@ -4580,6 +4452,9 @@ class ExecutedLectureEntryList(GenericAPIView):
         request_data, error_response = handle_request_body(request)
         if error_response:
             return error_response
+        college_register = request_data.get("register_scope") == "college"
+        if college_register and not is_portal_admin(request.user):
+            return Response({"n": 0, "msg": "Administrator access required."}, status=403)
 
         # Allow empty dropdown/date values to mean "no filter".
         filter_fields = (
@@ -4591,6 +4466,9 @@ class ExecutedLectureEntryList(GenericAPIView):
             "semester_id",
             "subject_id",
             "lecture_type",
+            "search",
+            "sort",
+            "faculty_id",
         )
 
         filter_data = {
@@ -4614,13 +4492,14 @@ class ExecutedLectureEntryList(GenericAPIView):
         faculty_id = str(request.user.id)
 
         lectures = LectureEntry.objects.filter(
-            faculty_id=faculty_id,
             lecture_status="COMPLETED",
             isActive=True,
             og_code=og_code,
         )
-        print("1",lectures.count())
-
+        if not college_register:
+            lectures = lectures.filter(faculty_id=faculty_id)
+        elif "faculty_id" in filters:
+            lectures = lectures.filter(faculty_id=str(filters["faculty_id"]))
         for field in (
             "academic_year_id",
             "course_id",
@@ -4636,18 +4515,17 @@ class ExecutedLectureEntryList(GenericAPIView):
             lectures = lectures.filter(
                 lecture_date__gte=filters["from_date"]
             )
-        print("2",lectures.count())
         if "to_date" in filters:
             lectures = lectures.filter(
                 lecture_date__lte=filters["to_date"]
             )
-        print("3",lectures.count())
-        # Subject and lecture type are stored on TimetableSlot.
-        if "subject_id" in filters or "lecture_type" in filters:
-            matching_slots = TimetableSlot.objects.filter(
-                og_code=og_code,
-            )
+        tenant_slots = TimetableSlot.objects.filter(og_code=og_code)
+        tenant_subjects = Subject.objects.filter(og_code=og_code)
+        tenant_classes = ClassGroup.objects.filter(og_code=og_code)
+        tenant_courses = Course.objects.filter(og_code=og_code)
 
+        if "subject_id" in filters or "lecture_type" in filters:
+            matching_slots = tenant_slots
             if "subject_id" in filters:
                 matching_slots = matching_slots.filter(
                     subject_id=str(filters["subject_id"])
@@ -4662,13 +4540,56 @@ class ExecutedLectureEntryList(GenericAPIView):
                     "id", flat=True
                 )
             )
-            print("4",lectures.count())
+        if search := filters.get("search"):
+            subject_matches = tenant_subjects.filter(subject_name__icontains=search)
+            subject_matches = subject_matches.annotate(
+                slot_subject_id=Cast("id", output_field=CharField())
+            )
+            searched_slots = tenant_slots.filter(
+                Q(subject_id__in=subject_matches.values("slot_subject_id"))
+                | Q(lecture_type__icontains=search)
+            )
+            lectures = lectures.filter(
+                Q(timetable_slot_id__in=searched_slots.values("id"))
+                | Q(course_id__in=tenant_courses.filter(course_name__icontains=search).values("id"))
+                | Q(class_id__in=tenant_classes.filter(class_name__icontains=search).values("id"))
+                | Q(teaching_method__icontains=search)
+            )
 
-        lectures = lectures.order_by("-lecture_date", "-id")
-        print("5",lectures.count())
+        sort = filters["sort"]
+        ordering = ("-lecture_date", "-id")
+        if sort == "oldest":
+            ordering = ("lecture_date", "id")
+        elif sort == "class":
+            class_name = tenant_classes.filter(id=OuterRef("class_id")).values("class_name")[:1]
+            lectures = lectures.annotate(register_sort_name=Subquery(class_name))
+            ordering = ("register_sort_name", *ordering)
+        elif sort == "subject":
+            slot_subject = tenant_slots.filter(id=OuterRef("timetable_slot_id")).values("subject_id")[:1]
+            subject_name = tenant_subjects.annotate(
+                slot_subject_id=Cast("id", output_field=CharField())
+            ).filter(slot_subject_id=OuterRef("register_subject_id")).values("subject_name")[:1]
+            lectures = lectures.annotate(
+                register_subject_id=Subquery(slot_subject),
+                register_sort_name=Subquery(subject_name),
+            )
+            ordering = ("register_sort_name", *ordering)
+
+        lectures = lectures.order_by(*ordering)
         # Paginate before loading names and execution counts.
         page = self.paginate_queryset(lectures)
         lecture_list = list(page if page is not None else lectures)
+        lecturers = {}
+        if college_register:
+            faculty_ids = set()
+            for lecture in lecture_list:
+                try:
+                    faculty_ids.add(uuid.UUID(lecture.faculty_id))
+                except (TypeError, ValueError):
+                    continue
+            lecturers = {str(user.id): person_name(user) for user in UserAdmin.objects.filter(
+                id__in=faculty_ids, og_code=og_code,
+            )}
 
         # Batch lookups avoid queries inside the response loop.
         slots = {
@@ -4731,27 +4652,18 @@ class ExecutedLectureEntryList(GenericAPIView):
             )
         }
 
-        execution_counts = {
-            row["lecture_entry_id"]: row
-            for row in (
-                LessonPlanExecution.objects.filter(
-                    lecture_entry_id__in=[
-                        lecture.id for lecture in lecture_list
-                    ],
-                    isActive=True,
-                    og_code=og_code,
-                )
-                .values("lecture_entry_id")
-                .annotate(
-                    lesson_plan_count=Count(
-                        "lesson_plan_id", distinct=True
-                    ),
-                    lesson_plan_unit_count=Count(
-                        "lesson_plan_unit_id", distinct=True
-                    ),
-                )
-            )
-        }
+        executions = list(LessonPlanExecution.objects.filter(
+            lecture_entry_id__in=[lecture.id for lecture in lecture_list],
+            isActive=True,
+            og_code=og_code,
+        ).order_by("lesson_plan_id", "lesson_plan_unit_id", "id"))
+        units = LessonPlanUnit.objects.filter(
+            id__in={execution.lesson_plan_unit_id for execution in executions},
+            og_code=og_code,
+        ).in_bulk()
+        executions_by_lecture = defaultdict(list)
+        for execution in executions:
+            executions_by_lecture[execution.lecture_entry_id].append(execution)
 
         result = []
 
@@ -4762,10 +4674,21 @@ class ExecutedLectureEntryList(GenericAPIView):
                 if slot and slot.subject_id not in (None, "")
                 else None
             )
-            counts = execution_counts.get(lecture.id, {})
+            lecture_executions = executions_by_lecture[lecture.id]
+            lesson_plan_units = []
+            for execution in lecture_executions:
+                unit = units.get(execution.lesson_plan_unit_id)
+                lesson_plan_units.append({
+                    "execution_id": execution.id,
+                    "unit_number": unit.unit_number if unit else None,
+                    "unit_title": unit.unit_title if unit else "",
+                    "topics_covered": execution.topics_covered,
+                    "remarks": execution.remarks,
+                })
 
             result.append({
                 "lecture_entry_id": lecture.id,
+                "faculty_name": lecturers.get(lecture.faculty_id, ""),
                 "date": lecture.lecture_date.isoformat(),
                 "academic_year_id": lecture.academic_year_id,
                 "academic_year_name": academic_years.get(
@@ -4782,19 +4705,20 @@ class ExecutedLectureEntryList(GenericAPIView):
                 "subject_id": subject_id,
                 "subject_name": subjects.get(subject_id, ""),
                 "timetable_slot_id": lecture.timetable_slot_id,
+                "attendance_available": bool(slot and slot.subject_id and (
+                    college_register or (slot.isActive and str(slot.faculty_id) == faculty_id)
+                )),
                 "lecture_type": slot.lecture_type if slot else "",
                 "period_number": slot.period_number if slot else None,
-                "start_time": lecture.start_time,
-                "end_time": lecture.end_time,
+                "start_time": lecture.start_time or (slot.start_time if slot else None),
+                "end_time": lecture.end_time or (slot.end_time if slot else None),
+                "room_number": slot.room_number if slot else None,
                 "lecture_status": lecture.lecture_status,
                 "teaching_method": lecture.teaching_method,
                 "remarks": lecture.remarks,
-                "lesson_plan_count": counts.get(
-                    "lesson_plan_count", 0
-                ),
-                "lesson_plan_unit_count": counts.get(
-                    "lesson_plan_unit_count", 0
-                ),
+                "lesson_plan_count": len({x.lesson_plan_id for x in lecture_executions}),
+                "lesson_plan_unit_count": len({x.lesson_plan_unit_id for x in lecture_executions}),
+                "lesson_plan_units": lesson_plan_units,
             })
 
         if page is not None:

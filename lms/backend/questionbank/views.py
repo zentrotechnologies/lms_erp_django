@@ -675,7 +675,7 @@ class QuestionList(GenericAPIView):
             tc_id=str(request.user.id)
 
 
-        tc_course_ids=list(CollegeCourses.objects.filter(college_id=tc_id).order_by('course_id').distinct('course_id').values_list('course_id',flat=True))
+        tc_course_ids=list(CollegeCourses.objects.filter(college_id=tc_id).order_by().values_list('course_id', flat=True).distinct())
         
         if request.user.user_type == 2:
             question_object = Question.objects.filter(isActive=True).order_by('-id')

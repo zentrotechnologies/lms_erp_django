@@ -74,25 +74,32 @@ class FindNumberOfExamQuestion(GenericAPIView):
         if error_response:
             return error_response
         
-        data = {}
-        data['name'] =  request_data.get('name')
-        data['course'] =  request_data.get('course')
-        data['time_to_solve'] =  request_data.get('time_to_solve')
-        data['difficulty_level'] =  request_data.get('difficulty_level')
-        data['question_type'] =  request_data.get('question_type')
-        data['exam_mode'] =  request_data.get('exam_mode')
-        data['total_marks'] =  request_data.get('total_marks')
-        
-        question_object = Question.objects.filter(isActive=True,course__icontains=data['course'],difficulty_level=data['difficulty_level'])
-        question_ser = QuestionSerializer(question_object,many=True)
-        
-        
-        questions_list = question_ser.data
-        
+        course = request_data.get("course")
+        difficulty = request_data.get("difficulty_level")
+        try:
+            fields = (course, request_data.get("total_marks"), request_data.get("time_to_solve"))
+            if any(type(value) not in (str, int) for value in fields):
+                raise ValueError
+            course_id, marks, duration = (int(value) for value in fields)
+            if min(course_id, marks, duration) < 1 or (marks + 1) * (duration + 1) > 1_000_000:
+                raise ValueError
+        except (TypeError, ValueError):
+            result = {"n": 0, "msg": "Enter a valid course, positive marks, and a duration within the exam limits.", "data": []}
+            return Response(encrypt_data(json.dumps(result)) if encryped_header == "1" else result)
+
+        questions = Question.objects.filter(
+            Q(og_code=request.user.og_code) | Q(og_code__isnull=True),
+            Q(course_id=course_id) | Q(course_id__isnull=True, course__icontains=str(course_id)),
+            isActive=True, is_archive=False, difficulty_level=difficulty,
+        )
+        questions_list = []
+        for question in questions.values("id", "marks", "time_to_solve", "course_id", "course"):
+            legacy_courses = question["course"] if isinstance(question["course"], list) else [question["course"]]
+            if question["course_id"] == course_id or str(course_id) in {str(value) for value in legacy_courses}:
+                questions_list.append(question)
         random.shuffle(questions_list)
-        combination = find_combinations(questions_list, int(data['total_marks']), int(data['time_to_solve']))
+        combination = find_combinations(questions_list, marks, duration)
         if combination:
-            shortlist_combination = combination[:4]
             response_={
                 "n": 1,
                 "msg": 'Exam Set created successfully',

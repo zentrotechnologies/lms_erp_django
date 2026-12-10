@@ -13,7 +13,9 @@ from course.models import *
 from master.models import *
 from master.serializers import *
 # Create your views here.
+from django.db import transaction
 from django.db.models import Q
+import uuid
 from enrollments.models import *
 from enrollments.serializers import *
 from schedule.models import *
@@ -636,10 +638,10 @@ class GetTicketCounts(GenericAPIView):
         elif request.user.user_type == 3:
             if request.user.is_parent_college==True and request.user.is_member == False and request.user.member_of in ['',None,'None']:
                 print("Parent college Admin",)
-                ticket_objs=ticket_objs.filter(Q(parent_college_id=request.user.id)|Q(raiseby=str(request.user.id))).order_by('id').distinct('id')
+                ticket_objs=ticket_objs.filter(Q(parent_college_id=request.user.id)|Q(raiseby=str(request.user.id)))
             elif request.user.is_parent_college == False and request.user.is_member == True and request.user.member_of != '':
                 print("Parent college Member",)
-                ticket_objs=ticket_objs.filter(Q(parent_college_id=request.user.member_of)|Q(raiseby=str(request.user.id))).order_by('id').distinct('id')
+                ticket_objs=ticket_objs.filter(Q(parent_college_id=request.user.member_of)|Q(raiseby=str(request.user.id)))
                 assign_tickets_ids=list(TicketAssign.objects.filter(userid=str(request.user.id),active=True).values_list('ticket',flat=True))
                 ticket_objs=ticket_objs.filter(Q(id__in=assign_tickets_ids)|Q(raiseby=str(request.user.id)))
 
@@ -656,26 +658,26 @@ class GetTicketCounts(GenericAPIView):
         elif request.user.user_type == 4:
             if request.user.is_parent_college == False and request.user.is_member == False  and request.user.parent_college != '':
                 print("Sub college Admin",)
-                ticket_objs=ticket_objs.filter(Q(sub_college_id=str(request.user.id))|Q(raiseby=str(request.user.id))).order_by('id').distinct('id')
+                ticket_objs=ticket_objs.filter(Q(sub_college_id=str(request.user.id))|Q(raiseby=str(request.user.id)))
 
 
                 
 
             elif request.user.is_parent_college == False and request.user.is_member == True  and request.user.parent_college != '':
                 print("Sub college Member",request.user.parent_college)
-                ticket_objs=ticket_objs.filter(Q(sub_college_id=str(request.user.member_of))|Q(raiseby=str(request.user.id))).order_by('id').distinct('id')
+                ticket_objs=ticket_objs.filter(Q(sub_college_id=str(request.user.member_of))|Q(raiseby=str(request.user.id)))
                 assign_tickets_ids=list(TicketAssign.objects.filter(userid=str(request.user.id),active=True).values_list('ticket',flat=True))
                 ticket_objs=ticket_objs.filter(Q(id__in=assign_tickets_ids)|Q(raiseby=str(request.user.id)))
         elif request.user.user_type == 5:
                 user_obj=UserAdmin.objects.filter(id=request.user.parent_college).first()
                 if user_obj is not None:
                     if user_obj.is_parent_college==True and user_obj.user_type==3:
-                        ticket_objs=ticket_objs.filter(Q(parent_college_id=str(user_obj.id))|Q(raiseby=str(request.user.id))).order_by('id').distinct('id')
+                        ticket_objs=ticket_objs.filter(Q(parent_college_id=str(user_obj.id))|Q(raiseby=str(request.user.id)))
                         assign_tickets_ids=list(TicketAssign.objects.filter(userid=str(request.user.id),active=True).values_list('ticket',flat=True))
                         ticket_objs=ticket_objs.filter(Q(id__in=assign_tickets_ids)|Q(raiseby=str(request.user.id)))
                         print("Parent college Faculty",)
                     elif user_obj.is_parent_college==False and user_obj.user_type==4:
-                        ticket_objs=ticket_objs.filter(Q(sub_college_id=str(user_obj.id))|Q(raiseby=str(request.user.id))).order_by('id').distinct('id')
+                        ticket_objs=ticket_objs.filter(Q(sub_college_id=str(user_obj.id))|Q(raiseby=str(request.user.id)))
                         assign_tickets_ids=list(TicketAssign.objects.filter(userid=str(request.user.id),active=True).values_list('ticket',flat=True))
                         ticket_objs=ticket_objs.filter(Q(id__in=assign_tickets_ids)|Q(raiseby=str(request.user.id)))
                         print("Sub college Faculty",)
@@ -699,18 +701,21 @@ class GetTicketCounts(GenericAPIView):
 
 
 
-        start_date=request_data.get('startdate')
-        if start_date is not None and start_date !='':
-            ticket_objs=ticket_objs.filter(createdAt__gte=start_date) 
-        
-        end_date=request_data.get('enddate')
-
-
-        if end_date is not None and end_date !='':
-            end_date_obj = datetime.strptime(end_date, "%Y-%m-%d")
-            new_end_date = end_date_obj + timedelta(days=1)
-            cend_date =str(new_end_date.strftime("%Y-%m-%d"))
-            ticket_objs=ticket_objs.filter(createdAt__lte=cend_date) 
+        try:
+            start = request_data.get("startdate")
+            end = request_data.get("enddate")
+            start = datetime.strptime(start, "%Y-%m-%d").date() if start else None
+            end = datetime.strptime(end, "%Y-%m-%d").date() if end else None
+        except (TypeError, ValueError):
+            result = {"n": 0, "msg": "Enter valid ticket dates in YYYY-MM-DD format.", "data": {}}
+            return Response(encrypt_data(json.dumps(result)) if encryped_header == "1" else result)
+        if start and end and start > end:
+            result = {"n": 0, "msg": "The end date must be on or after the start date.", "data": {}}
+            return Response(encrypt_data(json.dumps(result)) if encryped_header == "1" else result)
+        if start:
+            ticket_objs = ticket_objs.filter(createdAt__date__gte=start)
+        if end:
+            ticket_objs = ticket_objs.filter(createdAt__date__lte=end)
 
         subject_search=request_data.get('subject_search')
         if subject_search is not None and subject_search !='':
@@ -718,10 +723,14 @@ class GetTicketCounts(GenericAPIView):
 
         allticket=ticket_objs.count()
         closedticket=ticket_objs.filter(status="Closed").count()
-        openticket=ticket_objs.filter(status="Pending").count()
+        openticket=ticket_objs.filter(status="Open").count()
         pendingticket=ticket_objs.filter(status="Pending").count()
         reopenticket=ticket_objs.filter(status="Reopen").count()
-        assigned_ticket_ids=list(TicketAssign.objects.filter(active=True).order_by('ticket').distinct('ticket').values_list('ticket',flat=True))
+        assigned_ticket_ids = {
+            int(value) for value in TicketAssign.objects.filter(Q(og_code=og_code) | Q(og_code__isnull=True), active=True)
+            .order_by().values_list("ticket", flat=True).distinct()
+            if value and value.isascii() and value.isdigit() and len(value) < 19
+        }
         unassignedticket=ticket_objs.exclude(id__in=assigned_ticket_ids).count()
 
         data={}
@@ -734,33 +743,10 @@ class GetTicketCounts(GenericAPIView):
 
 
 
-        if encryped_header == "1" :
-            response_={
-                        "n": 0,
-                        "msg": 'Counts found successfully',
-                        "data":data                    
-                    }
-            data_to_serialize = convert_decimals_to_float(response_)
-            encdata = encrypt_data(json.dumps(data_to_serialize))
-
-
-
-            return Response(encdata,status=200)
-        else:
-            return Response(response_,status=200)
-    
-
-
-
-
-
-
-
-
-
-
-
-
+        response_ = {"n": 1, "msg": "Counts found successfully", "data": data}
+        if encryped_header == "1":
+            return Response(encrypt_data(json.dumps(convert_decimals_to_float(response_))), status=200)
+        return Response(response_, status=200)
 
 
 class FilterTicket(GenericAPIView):
@@ -916,101 +902,43 @@ class AssignUserToTicket(GenericAPIView):
             return error_response
         
         
-        msg=''
-        validation_status=True
-        ticket=request_data.get('ticket')
-        if ticket is None or ticket =='':
-            msg="Please provide ticket id "
-            validation_status=False 
-            
-            
-            
-        userid=request_data.get('userid')
-        if userid is None or userid =='':
-            msg="Please select ticket user id"
-            validation_status=False 
-            
-        
-        data={}
-        data['userid']=str(userid)
+        def respond(n, msg):
+            payload = {"n": n, "msg": msg, "data": ""}
+            return Response(encrypt_data(json.dumps(payload)) if encryped_header == "1" else payload)
 
-        user_obj=UserAdmin.objects.filter(id=str(userid),isActive=True).first()
-        if user_obj is None:
-            msg="provided user is not active"
-            validation_status=False 
+        ticket = str(request_data.get("ticket") or "").strip()
+        assignee_id = request_data.get("userid")
+        if not ticket.isascii() or not ticket.isdigit() or not 0 < len(ticket) < 19:
+            return respond(0, "Select a valid ticket.")
+        try:
+            assignee_id = uuid.UUID(str(assignee_id))
+        except (TypeError, ValueError):
+            return respond(0, "Select a valid ticket assignee.")
 
-        if (user_obj.user_type == 5) or (user_obj.user_type == 3 and user_obj.is_member == True) or (user_obj.user_type == 4 and user_obj.is_member == True) or (user_obj.user_type == 2 and user_obj.is_member == True):
-            data['username']=str(user_obj.first_name) +' '+str(user_obj.last_name)
-        else:
-            data['username']=user_obj.name
-        
-        data['ticket']=ticket
-        data['active']=True
-        data['updatedAt'] = timezone.now()
+        org = str(request.user.og_code)
+        assignee = UserAdmin.objects.filter(pk=assignee_id, isActive=True, og_code=org).first()
+        if assignee is None:
+            return respond(0, "Active ticket assignee not found.")
+        with transaction.atomic():
+            record = Ticket.objects.select_for_update().filter(pk=int(ticket), isActive=True, og_code=org).first()
+            if record is None:
+                return respond(0, "Ticket not found.")
+            assignments = TicketAssign.objects.filter(ticket=str(record.id)).filter(
+                Q(og_code=org) | Q(og_code__isnull=True)
+            )
+            previous = assignments.filter(userid=str(assignee.id)).first()
+            if previous and previous.active:
+                return respond(0, "User is already assigned to this ticket and active.")
+            assignments.filter(active=True).update(active=False)
+            name = assignee.name or " ".join(filter(None, (assignee.first_name, assignee.last_name)))
+            if previous:
+                previous.active, previous.og_code, previous.username = True, org, name
+                previous.updatedAt = timezone.now()
+                previous.save(update_fields=["active", "og_code", "username", "updatedAt"])
+                return respond(1, "Previous assign user is activated")
+            TicketAssign.objects.create(ticket=str(record.id), userid=str(assignee.id), username=name, og_code=org)
+            return respond(1, "New user assign to ticket")
 
-        previous_user_activate=False
-        previous_assign_user_obj=TicketAssign.objects.filter(ticket=ticket,userid=str(userid)).first()
-        if previous_assign_user_obj is not None:
-            if previous_assign_user_obj.active==True:
-                msg="User is already assigned to this ticket and active."
-                validation_status=False 
-            else:
-                previous_user_activate=True
-
-
-        if validation_status:
-            deactivate_assign_user=TicketAssign.objects.filter(ticket=ticket,active=True).update(active=False)
-            if previous_user_activate:
-                serializer=TicketAssignSerializer(previous_assign_user_obj,data=data,partial=True)
-                msg='Previous assign user is activated'
-            else:
-                serializer=TicketAssignSerializer(data=data)
-                msg='New user assign to ticket'
-
-
-
-            if serializer.is_valid():
-                serializer.save()
-                response_={
-                        "n": 1,
-                        "msg": msg,
-                        "data":''                     
-                    }
-                if encryped_header == "1" :
-                    data_to_serialize = convert_decimals_to_float(response_)
-                    encdata = encrypt_data(json.dumps(data_to_serialize))
-                    return Response(encdata,status=200)
-                else:
-                    return Response(response_,status=200)
-            else:
-                first_key, first_value = next(iter(serializer.errors.items()))
-                response_={
-                            "n": 0,
-                            "msg": first_key+' : '+ first_value[0],
-                            "data":serializer.errors                    
-                        }
-                if encryped_header == "1" :
-                    data_to_serialize = convert_decimals_to_float(response_)
-                    encdata = encrypt_data(json.dumps(data_to_serialize))
-                    return Response(encdata,status=200)
-                else:
-                    return Response(response_,status=200)
-                
-                
-                
-                
-        else:
-            response_={
-                        "n": 0,
-                        "msg": msg,
-                        "data":[]                     
-                    }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
 
 class AssignUserList(GenericAPIView):
     authentication_classes=[UserAdminJWTAuthentication]

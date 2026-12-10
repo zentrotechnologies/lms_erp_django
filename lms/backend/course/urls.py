@@ -1,6 +1,7 @@
 from django.contrib import admin
 from django.urls import path,include
 from .import views as v
+from .workspace import DownloadStudyMaterial, MaterialPublication, StudyMaterialLibrary
 
 
 urlpatterns = [
@@ -35,6 +36,9 @@ urlpatterns = [
         path('bulk-upload-lesson-plan',v.BulkUploadLessonPlan.as_view(),name='post'),
         path('upload-study-material',v.UploadStudyMaterial.as_view(),name='post'),
         path('lecture-study-material-context', v.LectureStudyMaterialContext.as_view(), name='lecture-study-material-context'),
+        path('study-material-library', StudyMaterialLibrary.as_view(), name='study-material-library'),
+        path('study-material-library/<int:item_id>/download', DownloadStudyMaterial.as_view(), name='download-study-material'),
+        path('study-material-library/<int:material_id>/publication', MaterialPublication.as_view(), name='study-material-publication'),
 
         path('bulk-upload-lesson-plan-lectures',v.BulkUploadLessonPlanLectures.as_view(),name='bulk-upload-lesson-plan-lectures'),
         path('lesson-plan-filter-list',v.LessonPlanFilterList.as_view(),name='post'),

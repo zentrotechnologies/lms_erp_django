@@ -1,10 +1,20 @@
 from . import views
+from . import portal
+from .dashboard import DashboardStatistics
+from .navigation import MyMenu
 from django.urls import include, path
 
 urlpatterns = [
     #Authentication
     path('login',views.UserLogin.as_view(), name='post'),
     path('logout',views.UserLogout.as_view(), name='post'),
+    path('my-profile', portal.SelfProfile.as_view(), name='my-profile'),
+    path('dashboard-statistics', DashboardStatistics.as_view(), name='dashboard-statistics'),
+    path('my-menu', MyMenu.as_view(), name='my-menu'),
+    path('portal-faculty', portal.PortalFaculty.as_view(), name='portal-faculty'),
+    path('change-password', portal.PortalChangePassword.as_view(), name='portal-change-password'),
+    path('request-password-reset', portal.PortalResetRequest.as_view(), name='portal-reset-request'),
+    path('confirm-password-reset', portal.PortalResetConfirm.as_view(), name='portal-reset-confirm'),
 
     # Super Admin
     path('add-admin',views.AddAdmin.as_view(), name='post'),

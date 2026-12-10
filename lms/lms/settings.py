@@ -98,6 +98,7 @@ EMAIL_HOST_USER='no-reply@zentrotechnologies.com'
 EMAIL_HOST_PASSWORD='wlfcvjbldrtxxjwn'
 EMAIL_PORT = 587
 DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
+LMS_PORTAL_URL = os.environ.get('LMS_PORTAL_URL', '')
 
 X_FRAME_OPTIONS = 'ALLOWALL'
 

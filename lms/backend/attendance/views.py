@@ -4,6 +4,8 @@ from rest_framework.generics import GenericAPIView
 import json
 from datetime import datetime, date, timedelta, time
 from django.utils import timezone
+from django.db.models import Q
+from adminauth.portal import PortalAuthentication
 
 from .models import *
 from master.models import *
@@ -1021,8 +1023,10 @@ def _approved_leave_on(faculty_id, d):
         start_date__lte=d, end_date__gte=d).exists()
 
 
-def _is_holiday(d):
-    return AttendanceHoliday.objects.filter(holiday_date=d, isActive=True).exists()
+def _is_holiday(d, org):
+    return AttendanceHoliday.objects.filter(
+        Q(og_code=org) | Q(og_code__isnull=True), holiday_date=d, isActive=True,
+    ).exists()
 
 
 def _parse_clock(value, field_name, base_date):
@@ -1046,7 +1050,7 @@ def _parse_clock(value, field_name, base_date):
     return combined, None
 
 
-def _facility_day_status(faculty_id, d):
+def _facility_day_status(faculty_id, d, org):
     base = {
         'date': d,
         'day_name': d.strftime('%A'),
@@ -1088,7 +1092,7 @@ def _facility_day_status(faculty_id, d):
         base['status'] = 'WEEKLY_OFF'
         base['remarks'] = 'Weekly off'
         return base
-    if _is_holiday(d):
+    if _is_holiday(d, org):
         base['status'] = 'HOLIDAY'
         base['remarks'] = 'Holiday'
         return base
@@ -1134,7 +1138,7 @@ class MarkFacultyAttendance(GenericAPIView):
             return _error_response(request, 'Faculty is on approved leave on this date (check-in/check-out not applicable).')
         if attendance_date.weekday() >= 5:
             return _error_response(request, 'Cannot mark attendance on a weekly off day.')
-        if _is_holiday(attendance_date):
+        if _is_holiday(attendance_date, str(request.user.og_code)):
             return _error_response(request, 'Cannot mark attendance on a holiday.')
 
         check_in, err = _parse_clock(request_data.get('check_in'), 'check_in', attendance_date)
@@ -1232,7 +1236,7 @@ class FacultyDailyAttendance(GenericAPIView):
         rows = []
         d = start_date
         while d <= end_date:
-            rows.append(_facility_day_status(faculty_id, d))
+            rows.append(_facility_day_status(faculty_id, d, str(request.user.og_code)))
             d += timedelta(days=1)
         return _final_response(request, {
             "n": 1,
@@ -1298,7 +1302,7 @@ class FacultyAttendanceSummary(GenericAPIView):
         attended_days = 0
         d = start_date
         while d <= end_date:
-            status = _facility_day_status(faculty_id, d)['status']
+            status = _facility_day_status(faculty_id, d, str(request.user.og_code))['status']
             summary_counts[status] = summary_counts.get(status, 0) + 1
             fa = FacultyAttendance.objects.filter(faculty_id=str(faculty_id), attendance_date=d, isActive=True,og_code=str(request.user.og_code)).first()
             if fa is not None and fa.total_hours is not None and status in ('PRESENT', 'LATE', 'EARLY', 'LATE_EARLY'):
@@ -1360,18 +1364,16 @@ class AddHoliday(GenericAPIView):
         holiday_date, err = _parse_date(request_data.get('holiday_date'), 'holiday_date')
         if err or holiday_date is None:
             return _error_response(request, 'holiday_date is required (YYYY-MM-DD).')
-        name = request_data.get('name')
-        if name in (None, ""):
-            return _error_response(request, 'name is required.')
-        obj, created = AttendanceHoliday.objects.get_or_create(
-            holiday_date=holiday_date,
-            defaults={'name': name, 'createdBy': str(user.id), 'isActive': True})
-        if not created:
-            obj.name = name
-            obj.isActive = True
-            obj.updatedBy = str(user.id)
-            obj.updatedAt = timezone.now()
-            obj.save()
+        name = str(request_data.get('name') or '').strip()
+        if not name or len(name) > 150:
+            return _error_response(request, 'Enter a holiday name of up to 150 characters.')
+        if not user.og_code:
+            return _error_response(request, 'A college is required to manage holidays.')
+        obj, _ = AttendanceHoliday.objects.update_or_create(
+            holiday_date=holiday_date, og_code=user.og_code,
+            defaults={'name': name, 'updatedBy': str(user.id), 'updatedAt': timezone.now(), 'isActive': True},
+            create_defaults={'name': name, 'createdBy': str(user.id), 'isActive': True},
+        )
         return _final_response(request, {
             "n": 1,
             'msg': 'Holiday saved successfully.',
@@ -1384,12 +1386,18 @@ class AddHoliday(GenericAPIView):
 
 
 class HolidayList(GenericAPIView):
-    authentication_classes=[UserAdminJWTAuthentication]
+    authentication_classes=[PortalAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
     def post(self, request):
-        holidays = AttendanceHoliday.objects.filter(isActive=True,og_code=str(request.user.og_code)).order_by('holiday_date')
-        data = [{'id': h.id, 'holiday_date': h.holiday_date, 'name': h.name} for h in holidays]
+        org = request.user.og_code
+        holidays = AttendanceHoliday.objects.filter(Q(og_code=org) | Q(og_code__isnull=True), isActive=True)
+        by_date = {}
+        for holiday in holidays.order_by('holiday_date', 'id'):
+            if holiday.holiday_date not in by_date or holiday.og_code == org:
+                by_date[holiday.holiday_date] = holiday
+        data = [{'id': h.id, 'holiday_date': h.holiday_date, 'name': h.name, 'shared': h.og_code is None}
+                for h in by_date.values()]
         return _final_response(request, {
             "n": 1,
             'msg': 'Holidays found successfully.',

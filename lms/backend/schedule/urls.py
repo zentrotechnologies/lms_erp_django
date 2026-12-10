@@ -1,6 +1,7 @@
 from django.contrib import admin
 from django.urls import path,include
 from .import views as v
+from .workspace import MyTimetable
 
 
 urlpatterns = [
@@ -22,6 +23,7 @@ urlpatterns = [
     path('template-delete',v.TemplateDelete.as_view(),name='template-delete'),
     path('template-details',v.TemplateDetails.as_view(),name='template-details'),
     path('add-template',v.AddTemplate.as_view(),name='add-template'),
+    path('template-validity', v.TemplateValidity.as_view(), name='template-validity'),
 
 
     
@@ -57,4 +59,5 @@ urlpatterns = [
     path('complete-saved-lecture-unit', v.CompleteSavedLectureUnit.as_view(), name='complete-saved-lecture-unit'),
     path('get-students-list-for-the-lecture',v.GetStidentsListForTheLecture.as_view(),name='get-students-list-for-the-lecture'),
     path("executed-lecture-entry-list",v.ExecutedLectureEntryList.as_view(),name="executed-lecture-entry-list",),
+    path("my-timetable", MyTimetable.as_view(), name="my-timetable"),
 ]

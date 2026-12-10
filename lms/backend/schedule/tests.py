@@ -4,7 +4,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from adminauth.models import UserAdmin, UserAdminToken
-from course.models import Course, CourseClass
+from course.models import Course, CourseClass, Subject
 from master.models import AcademicYear, ClassGroup, Department, Semester
 from schedule.models import TimetableSlot, TimetableTemplate
 
@@ -34,7 +34,7 @@ class ScheduleAPITestBase(TestCase):
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.token}')
 
         self.academic_year = AcademicYear.objects.create(
-            academic_year_name='2026-2027',
+            academic_year_name='2026-2027', og_code='TC001',
             start_date=date(2026, 6, 1),
             end_date=date(2027, 5, 31),
             is_current=True,
@@ -46,59 +46,27 @@ class ScheduleAPITestBase(TestCase):
             department_name='Computer Science',
             status=True,
         )
-        self.program = Program.objects.create(
-            department_id=self.department.id,
-            program_code='CS',
-            program_name='Computer Science',
-            program_type='UG',
-            duration_years=4,
-            total_semesters=8,
-            status=True,
-        )
-        self.semester = Semester.objects.create(
-            program_id=self.program.id,
-            semester_number=1,
-            semester_name='Semester 1',
-            status=True,
-        )
-        self.semester2 = Semester.objects.create(
-            program_id=self.program.id,
-            semester_number=2,
-            semester_name='Semester 2',
-            status=True,
-        )
+        self.semester = Semester.objects.create(semester_number=1, semester_name='Semester 1')
+        self.semester2 = Semester.objects.create(semester_number=2, semester_name='Semester 2')
         self.class_group = ClassGroup.objects.create(
-            academic_year_id=self.academic_year.id,
-            department_id=self.department.id,
-            program_id=self.program.id,
-            semester_id=self.semester.id,
-            class_name='Computer Science',
-            division='A',
-            batch_name='2026',
-            status=True,
+            semester_ids=[self.semester.id], class_name='Computer Science', division='A', batch_name='2026', og_code='TC001',
         )
         self.class_group2 = ClassGroup.objects.create(
-            academic_year_id=self.academic_year.id,
-            department_id=self.department.id,
-            program_id=self.program.id,
-            semester_id=self.semester.id,
-            class_name='Computer Science',
-            division='B',
-            batch_name='2026',
-            status=True,
+            semester_ids=[self.semester.id], class_name='Computer Science', division='B', batch_name='2026', og_code='TC001',
         )
         self.course = Course.objects.create(
             course_name='Data Structures',
             course_code='DS101',
             course_type='THEORY',
-            total_lectures=1,
-            total_practicals=0,
             semester_count=1,
             duration='1',
             department_id=self.department.id,
             og_code='TC001',
         )
+        self.subject = Subject.objects.create(subject_name='Data Structures', subject_code='DS101', og_code='TC001')
+        self.other_course = Course.objects.create(course_name='Algorithms', course_code='AL101', og_code='TC001', course_status='Active')
         self.template = TimetableTemplate.objects.create(
+            course_id=self.course.id, semester_id=self.semester.id, og_code='TC001',
             academic_year_id=self.academic_year.id,
             class_group_id=self.class_group.id,
             template_name='Test Template',
@@ -106,6 +74,7 @@ class ScheduleAPITestBase(TestCase):
             created_by='admin',
         )
         self.template2 = TimetableTemplate.objects.create(
+            course_id=self.other_course.id, semester_id=self.semester.id, og_code='TC001',
             academic_year_id=self.academic_year.id,
             class_group_id=self.class_group2.id,
             template_name='Test Template B',
@@ -118,12 +87,12 @@ class ScheduleAPITestBase(TestCase):
             period_number=1,
             start_time='09:00',
             end_time='10:00',
-            course_id=self.course.id,
+            subject_id=str(self.subject.id), og_code='TC001',
             faculty_id='1',
             room_number='R101',
             entry_for='lecture',
             lecture_type='THEORY',
-            is_active=True,
+            isActive=True,
         )
 
     def _post(self, url, payload):
@@ -167,10 +136,12 @@ class TemplateDetailsAPITest(ScheduleAPITestBase):
         self.assertEqual(len(data['slots'][0]['lectures']), 1)
 
     def test_resolves_valid_uuid_faculty_name(self):
+        self.slot.faculty_id = str(self.user.id)
+        self.slot.save(update_fields=['faculty_id'])
         response = self._post('/api/schedule/template-details', {'template_id': self.template.id})
 
         faculty_name = response.data['data']['slots'][0]['lectures'][0]['faculty_name']
-        self.assertEqual(faculty_name, '')
+        self.assertEqual(faculty_name, 'Faculty One')
 
 
 class ClassListByCourseAPITest(ScheduleAPITestBase):
@@ -178,12 +149,12 @@ class ClassListByCourseAPITest(ScheduleAPITestBase):
         super().setUp()
         CourseClass.objects.create(
             course_id=self.course.id,
-            class_id=self.class_group.id,
+            class_id=self.class_group.id, og_code='TC001',
             isActive=True,
         )
         CourseClass.objects.create(
             course_id=self.course.id,
-            class_id=self.class_group2.id,
+            class_id=self.class_group2.id, og_code='TC001',
             isActive=True,
         )
 
@@ -206,8 +177,6 @@ class ClassListByCourseAPITest(ScheduleAPITestBase):
             course_name='Algorithms',
             course_code='AL101',
             course_type='THEORY',
-            total_lectures=1,
-            total_practicals=0,
             semester_count=1,
             duration='1',
             department_id=self.department.id,
@@ -228,10 +197,7 @@ class ClassListByCourseAPITest(ScheduleAPITestBase):
         for item in data:
             self.assertEqual(item['course_id'], self.course.id)
             self.assertEqual(item['course_name'], 'Data Structures')
-            self.assertEqual(item['academic_year_name'], '2026-2027')
-            self.assertEqual(item['department_name'], 'Computer Science')
-            self.assertEqual(item['program_name'], 'Computer Science')
-            self.assertEqual(item['semester_name'], 'Semester 1')
+            self.assertEqual(item['semester_list'][0]['semester_name'], 'Semester 1')
 
     def test_filter_by_semester(self):
         response = self._post('/api/schedule/class-list-by-course', {
@@ -253,19 +219,17 @@ class ClassListByCourseAPITest(ScheduleAPITestBase):
 
 
 class TimetableTemplateListAPITest(ScheduleAPITestBase):
-    def test_missing_academic_year_id(self):
+    def test_academic_year_filter_is_optional(self):
         response = self._post('/api/schedule/timetable-template-list', {'semester_id': self.semester.id})
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data['n'], 0)
-        self.assertEqual(response.data['msg'], 'academic_year_id is required')
+        self.assertEqual(response.data['count'], 2)
 
-    def test_missing_semester_id(self):
+    def test_semester_filter_is_optional(self):
         response = self._post('/api/schedule/timetable-template-list', {'academic_year_id': self.academic_year.id})
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data['n'], 0)
-        self.assertEqual(response.data['msg'], 'semester_id is required')
+        self.assertEqual(response.data['count'], 2)
 
     def test_success_returns_paginated_templates(self):
         response = self._post('/api/schedule/timetable-template-list', {
@@ -312,17 +276,17 @@ class TimetableTemplateListAPITest(ScheduleAPITestBase):
 
 class TemplateSlotEditAPITest(ScheduleAPITestBase):
     def test_missing_template_id(self):
-        response = self._post('/api/schedule/template-edit', {
+        response = self._post('/api/schedule/slot-edit', {
             'lecture_day': 0,
             'lecture_no': 1,
         })
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['n'], 0)
-        self.assertEqual(response.data['msg'], 'template_id is required')
+        self.assertEqual(response.data['msg'], 'Enter a valid timetable slot.')
 
     def test_invalid_lecture_day_range(self):
-        response = self._post('/api/schedule/template-edit', {
+        response = self._post('/api/schedule/slot-edit', {
             'template_id': self.template.id,
             'lecture_day': 9,
             'lecture_no': 1,
@@ -330,10 +294,10 @@ class TemplateSlotEditAPITest(ScheduleAPITestBase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['n'], 0)
-        self.assertEqual(response.data['msg'], 'lecture_day must be between 0 and 6')
+        self.assertEqual(response.data['msg'], 'Timetable slot not found.')
 
     def test_invalid_lecture_no(self):
-        response = self._post('/api/schedule/template-edit', {
+        response = self._post('/api/schedule/slot-edit', {
             'template_id': self.template.id,
             'lecture_day': 0,
             'lecture_no': 0,
@@ -341,10 +305,10 @@ class TemplateSlotEditAPITest(ScheduleAPITestBase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['n'], 0)
-        self.assertEqual(response.data['msg'], 'lecture_no must be a positive integer')
+        self.assertEqual(response.data['msg'], 'Timetable slot not found.')
 
     def test_non_integer_values(self):
-        response = self._post('/api/schedule/template-edit', {
+        response = self._post('/api/schedule/slot-edit', {
             'template_id': self.template.id,
             'lecture_day': 'abc',
             'lecture_no': 1,
@@ -354,7 +318,7 @@ class TemplateSlotEditAPITest(ScheduleAPITestBase):
         self.assertEqual(response.data['n'], 0)
 
     def test_template_not_found(self):
-        response = self._post('/api/schedule/template-edit', {
+        response = self._post('/api/schedule/slot-edit', {
             'template_id': 999999,
             'lecture_day': 0,
             'lecture_no': 1,
@@ -362,10 +326,10 @@ class TemplateSlotEditAPITest(ScheduleAPITestBase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['n'], 0)
-        self.assertEqual(response.data['msg'], 'Template not found')
+        self.assertEqual(response.data['msg'], 'Timetable slot not found.')
 
     def test_slot_not_found(self):
-        response = self._post('/api/schedule/template-edit', {
+        response = self._post('/api/schedule/slot-edit', {
             'template_id': self.template.id,
             'lecture_day': 5,
             'lecture_no': 9,
@@ -373,13 +337,14 @@ class TemplateSlotEditAPITest(ScheduleAPITestBase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['n'], 0)
-        self.assertEqual(response.data['msg'], 'Lecture not found for this template')
+        self.assertEqual(response.data['msg'], 'Timetable slot not found.')
 
     def test_successful_update(self):
-        response = self._post('/api/schedule/template-edit', {
+        response = self._post('/api/schedule/slot-edit', {
             'template_id': self.template.id,
             'lecture_day': 0,
             'lecture_no': 1,
+            'faculty_id': '',
             'start_time': '10:00',
             'end_time': '11:00',
             'room_number': 'R202',
@@ -440,29 +405,18 @@ class TimetableByFiltersAPITest(ScheduleAPITestBase):
         self.assertEqual(len(data), 2)
 
     def test_course_filter(self):
-        other_course = Course.objects.create(
-            course_name='Algorithms',
-            course_code='AL101',
-            course_type='THEORY',
-            total_lectures=1,
-            total_practicals=0,
-            semester_count=1,
-            duration='1',
-            department_id=self.department.id,
-            og_code='TC001',
-        )
         TimetableSlot.objects.create(
             timetable_template_id=self.template2.id,
             day_of_week=0,
             period_number=1,
             start_time='09:00',
             end_time='10:00',
-            course_id=other_course.id,
+            subject_id=str(self.subject.id), og_code='TC001',
             faculty_id='1',
             room_number='R101',
             entry_for='lecture',
             lecture_type='THEORY',
-            is_active=True,
+            isActive=True,
         )
         response = self._post('/api/schedule/timetable-by-filters', {
             'academic_year_id': self.academic_year.id,
@@ -479,7 +433,7 @@ class TimetableByFiltersAPITest(ScheduleAPITestBase):
             for day_row in template['slots']:
                 matched.extend(day_row['lectures'])
         self.assertTrue(matched)
-        self.assertEqual({l['course_name'] for l in matched}, {'Data Structures'})
+        self.assertEqual({l['subject_name'] for l in matched}, {'Data Structures'})
         self.assertEqual({l['course_id'] for l in matched}, {self.course.id})
 
     def test_slots_ordered_by_day_and_period(self):
@@ -489,12 +443,12 @@ class TimetableByFiltersAPITest(ScheduleAPITestBase):
             period_number=2,
             start_time='11:00',
             end_time='12:00',
-            course_id=self.course.id,
+            subject_id=str(self.subject.id), og_code='TC001',
             faculty_id='1',
             room_number='R101',
             entry_for='lecture',
             lecture_type='THEORY',
-            is_active=True,
+            isActive=True,
         )
         response = self._post('/api/schedule/timetable-by-filters', {
             'template_id': self.template.id,
@@ -511,8 +465,6 @@ class CourseFilterListAPITest(ScheduleAPITestBase):
             course_name='Operating Systems',
             course_code='OS101',
             course_type='THEORY',
-            total_lectures=1,
-            total_practicals=0,
             semester_count=1,
             duration='1',
             department_id=self.department.id,
@@ -524,8 +476,6 @@ class CourseFilterListAPITest(ScheduleAPITestBase):
             course_name='Databases',
             course_code='DB101',
             course_type='THEORY',
-            total_lectures=1,
-            total_practicals=0,
             semester_count=1,
             duration='1',
             department_id=self.department.id,
@@ -541,7 +491,7 @@ class CourseFilterListAPITest(ScheduleAPITestBase):
         self.assertEqual(response.data['n'], 1)
         self.assertEqual(response.data['msg'], 'Course list found  successfully')
         codes = {item['course_code'] for item in response.data['data']}
-        self.assertEqual(codes, {'DS101', 'OS101', 'DB101'})
+        self.assertEqual(codes, {'DS101', 'OS101', 'DB101', 'AL101'})
 
     def test_filter_by_course_status(self):
         response = self._post('/api/course/college-course-filter-list', {'course_status': 'Approved'})
@@ -582,11 +532,17 @@ class CourseFilterListAPITest(ScheduleAPITestBase):
 
 
 class AddTemplateAPITest(ScheduleAPITestBase):
+    def setUp(self):
+        super().setUp()
+        CourseClass.objects.create(course_id=self.course.id, class_id=self.class_group.id, og_code='TC001')
+
     def _payload(self, **overrides):
         payload = {
             'template_name': 'Regular Week',
             'academic_year_id': self.academic_year.id,
             'class_group_id': self.class_group.id,
+            'course_id': self.course.id,
+            'semester_id': self.semester.id,
             'effective_from': '2026-07-01',
             'effective_to': '2026-12-31',
             'periods_per_day': 3,
@@ -673,7 +629,7 @@ class AddTemplateAPITest(ScheduleAPITestBase):
         self.assertEqual(first.period_number, 1)
         self.assertEqual(first.start_time, '09:00')
         self.assertEqual(first.end_time, '10:00')
-        self.assertEqual(first.course_id, 0)
+        self.assertIsNone(first.subject_id)
         self.assertEqual(first.entry_for, 'lecture')
         period_numbers = list(slots.values_list('period_number', flat=True))
         self.assertEqual(period_numbers, [1, 2, 3, 1, 2, 3])
@@ -696,4 +652,4 @@ class AddTemplateAPITest(ScheduleAPITestBase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['n'], 0)
-        self.assertEqual(response.data['msg'], 'A template with this name already exists for this class')
+        self.assertEqual(response.data['msg'], 'A template with this name already exists for this class and semester')
