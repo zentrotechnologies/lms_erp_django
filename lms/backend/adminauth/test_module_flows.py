@@ -9,14 +9,14 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from adminauth.models import Country, MainRoles, MenuDetails, Permissions, UserAdmin
-from attendance.models import AttendanceHoliday, CandidateAttendance, FacultyAttendance, FacultySalaryRate, LeaveApplication, LeaveType
+from attendance.models import AttendanceHoliday, CandidateAttendance, FacultyAttendance, FacultySalaryRate, LeaveApplication, LeaveDesignationChange, LeaveType, LeaveTypeAllotment
 from candidate.views import admission_capacity_error
 from candidate.models import AdmissionApplication, Candidate
 from course.models import Course, CourseClass, CourseSubjects, FacultyCourseAllocation, LessonPlan, LessonPlanUnit, StudentSubjectAllocation, Subject
 from enrollments.models import Enrollments
 from master.models import AcademicYear, ClassGroup, Semester
 from questionbank.models import Question
-from schedule.models import LectureEntry
+from schedule.models import LectureEntry, TimetableSlot
 from ticket.models import Ticket
 from usermanagement.models import Designation
 
@@ -428,3 +428,143 @@ class ModuleFlowTests(TestCase):
         with patch("attendance.staff_workspace.staff_today", return_value=date(2026, 12, 10)):
             payroll = self.get("attendance", f"staff-payroll?faculty_id={employee_id}&month=2026-12")
         self.assertEqual(Decimal(str(payroll["data"]["monthly_amount"])), Decimal("45000.25"))
+
+
+    def test_faculty_limit_counts_distinct_subjects_across_classes(self):
+        division = ClassGroup.objects.create(class_name="Division B", semester_ids=[self.semester.id], og_code="TEST")
+        CourseClass.objects.create(course_id=self.course.id, class_id=division.id, og_code="TEST")
+        second = Subject.objects.create(subject_name="Data Structures", subject_code="CS2", og_code="TEST")
+        third = Subject.objects.create(subject_name="Databases", subject_code="CS3", og_code="TEST")
+        for subject in (self.subject, second, third):
+            CourseSubjects.objects.create(course_id=self.course.id, subject_id=subject.id, semester_no=self.semester.id, og_code="TEST")
+        endpoint = "allocate-subjects-to-faculty"
+        payload = {**self.scope, "faculty_id": str(self.teacher.id), "subject_ids": [self.subject.id, second.id]}
+        self.assertEqual(self.post("course", endpoint, payload)["n"], 1)
+        self.assertEqual(self.post("course", endpoint, {**payload, "class_id": division.id, "subject_ids": [self.subject.id]})["n"], 1)
+        attempted = self.post("course", endpoint, {**payload, "class_id": division.id, "subject_ids": [third.id]})
+        self.assertEqual(attempted["n"], 0)
+        self.assertIn("at most two", attempted["msg"])
+        self.assertSetEqual(set(FacultyCourseAllocation.objects.filter(isActive=True).values_list("subject_id", flat=True)),
+                            {self.subject.id, second.id})
+
+    def test_leave_cover_two_stage_review_and_lock(self):
+        designation = Designation.objects.create(role_code="LECTURER", role_name="Lecturer", og_code="TEST")
+        UserAdmin.objects.filter(pk=self.teacher.id).update(designation=designation.id, department_id=11)
+        self.teacher.refresh_from_db()
+        hod = UserAdmin.objects.create_user(email="leave-hod@example.test", role=5, user_type=5,
+            faculty_sub_role="HOD", department_id=11, og_code="TEST")
+        substitute = UserAdmin.objects.create_user(email="cover@example.test", role=5, user_type=5,
+            faculty_sub_role="TEACHER", department_id=11, og_code="TEST")
+        teacher = self.as_user(self.teacher)
+        kind = self.post("attendance", "add-leave-type", {"leave_type_name": "Annual leave", "is_paid": True})["data"]
+        allotment = self.post("attendance", "add-leave-allotment", {
+            "leave_type_id": kind["id"], "designation_id": designation.id, "academic_year_id": self.year.id,
+            "allowed": 8, "carry_forward_cap": 2,
+        })
+        self.assertEqual(allotment["n"], 1, allotment)
+        template = self.post("schedule", "add-template", {
+            **self.scope, "class_group_id": self.group.id, "template_name": "Leave week", "days": [3], "periods_per_day": 1,
+        })
+        slot_id = template["data"]["slots"][0]["id"]
+        TimetableSlot.objects.filter(pk=slot_id).update(faculty_id=str(self.teacher.id), subject_id=str(self.subject.id))
+        day = "2026-12-10"
+        request = {"leave_type": "Annual leave", "start_date": day, "end_date": day, "reason": "Test leave"}
+        preview = self.post("attendance", "leave-timetable", request, client=teacher)
+        self.assertEqual(preview["data"][0]["slot_id"], slot_id)
+        self.assertEqual(self.post("attendance", "apply-leave", request, client=teacher)["n"], 0)
+        request["adjacent_assignments"] = [{"date": day, "slot_id": slot_id, "faculty_id": str(substitute.id)}]
+        result = self.post("attendance", "apply-leave", request, client=teacher)
+        self.assertEqual(result["n"], 1, result)
+        leave_id = result["data"]["id"]
+        self.assertEqual(self.post("attendance", "review-leave", {"id": leave_id, "level": "HOD", "status": "APPROVED"})["n"], 0)
+        admin_review = self.post("attendance", "review-leave", {"id": leave_id, "level": "ADMIN", "status": "APPROVED"})
+        self.assertEqual(admin_review["data"]["status"], "PENDING")
+        self.assertEqual(self.post("attendance", "delete-leave", {"id": leave_id}, client=teacher)["n"], 0)
+        self.assertEqual(self.post("attendance", "update-leave", {"id": leave_id, **request}, client=teacher)["n"], 0)
+        hod_review = self.post("attendance", "review-leave", {"id": leave_id, "level": "HOD", "status": "APPROVED"}, client=self.as_user(hod))
+        self.assertEqual(hod_review["data"]["status"], "APPROVED")
+        self.assertEqual(self.get("schedule", f"my-timetable?date={day}", client=teacher)["data"], [])
+        covered = self.get("schedule", f"my-timetable?date={day}", client=self.as_user(substitute))["data"]
+        self.assertEqual(covered[0]["timetable_slot_id"], slot_id)
+        self.assertEqual(self.post("attendance", "my-leave-balance", {"academic_year_id": self.year.id}, client=teacher)["data"][0]["available"], 7)
+
+
+        plan = LessonPlan.objects.create(**self.scope, subject_id=self.subject.id, title="Coverage lesson",
+            prepared_by=str(self.teacher.id), og_code="TEST")
+        unit = LessonPlanUnit.objects.create(lesson_plan_id=plan.id, unit_number=1, unit_title="Arrays", planned_lectures=2, og_code="TEST")
+        scope = {**self.scope, "date": day, "subject_id": self.subject.id, "timetable_slot_id": slot_id}
+        sub_client = self.as_user(substitute)
+        listed = self.post("course", "get-lesson-plan-units-for-the-day", scope, client=sub_client)
+        self.assertEqual(listed["data"][0]["id"], unit.id)
+        saved = self.post("schedule", "save-new-lecture-entry", {
+            **scope, "lecture_date": day, "teaching_method": "Demonstration",
+            "lesson_plan_units": [{"unit_id": unit.id, "status": "INCOMPLETE", "lecture_count": "1.0"}],
+        }, client=sub_client)
+        self.assertEqual(saved["n"], 1, saved)
+        self.assertEqual(LectureEntry.objects.get(timetable_slot_id=slot_id).faculty_id, str(substitute.id))
+
+    def test_leave_without_hod_can_be_rejected_at_one_stage(self):
+        UserAdmin.objects.filter(pk=self.teacher.id).update(department_id=None)
+        leave = LeaveApplication.objects.create(applicant_type="faculty", applicant_id=str(self.teacher.id),
+            leave_type="Personal leave", start_date="2026-12-11", end_date="2026-12-11",
+            status="PENDING", reason="Test leave", number_of_days=1, og_code="TEST")
+        outcome = self.post("attendance", "review-leave", {"id": leave.id, "level": "HOD", "status": "REJECTED"})
+        self.assertEqual(outcome["data"]["status"], "REJECTED")
+        self.assertEqual(self.post("attendance", "delete-leave", {"id": leave.id}, client=self.as_user(self.teacher))["n"], 0)
+
+    def test_staff_excel_import_accepts_the_sample_layout(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+        UserAdmin.objects.filter(pk=self.teacher.id).update(employee_code="EMP-EXCEL")
+        sample = self.client.get("/api/reports/upload-sample/staff-attendance")
+        workbook = load_workbook(BytesIO(b"".join(sample.streaming_content)))
+        workbook.active.append(["EMP-EXCEL", date(2026, 12, 1), "09:00", "17:00", 18.6, 73.8, 18.6, 73.8])
+        output = BytesIO()
+        workbook.save(output)
+        workbook.close()
+        with patch("attendance.staff_workspace.staff_today", return_value=date(2026, 12, 10)):
+            imported = self.post("attendance", "staff-attendance-import", {
+                "file": SimpleUploadedFile("punches.xlsx", output.getvalue())
+            }, format="multipart")
+        self.assertEqual(imported["n"], 1, imported)
+        self.assertEqual(FacultyAttendance.objects.get().total_hours, Decimal("8.00"))
+
+    def test_leave_carry_cap_uses_prior_designation_and_new_full_allowance(self):
+        from attendance.leave_rules import leave_balances
+        previous = AcademicYear.objects.create(academic_year_name="2025-26", og_code="TEST",
+            start_date="2025-06-01", end_date="2026-05-31")
+        old = Designation.objects.create(role_code="OLD", role_name="Old", og_code="TEST")
+        new = Designation.objects.create(role_code="NEW", role_name="New", og_code="TEST")
+        sick = LeaveType.objects.create(leave_type_name="Sick leave", og_code="TEST", is_paid=True)
+        LeaveTypeAllotment.objects.create(academic_year_id=previous.id, designation_id=old.id, leave_type_id=sick.id, allowed=6, og_code="TEST")
+        LeaveTypeAllotment.objects.create(academic_year_id=self.year.id, designation_id=new.id, leave_type_id=sick.id,
+            allowed=12, carry_forward_cap=3, og_code="TEST")
+        LeaveDesignationChange.objects.create(employee_id=self.teacher.id, previous_designation_id=old.id,
+            effective_date="2026-07-05", og_code="TEST")
+        UserAdmin.objects.filter(pk=self.teacher.id).update(designation=new.id)
+        self.teacher.refresh_from_db()
+        for start, end in (("2026-02-01", "2026-02-02"), ("2026-06-10", "2026-06-11")):
+            LeaveApplication.objects.create(applicant_type="faculty", applicant_id=str(self.teacher.id), leave_type=sick.leave_type_name,
+                start_date=start, end_date=end, status="APPROVED", reason="Test", number_of_days=2, og_code="TEST")
+        year = AcademicYear.objects.get(pk=self.year.id)
+        balance = leave_balances(self.teacher, year)[0]
+        self.assertEqual(balance["carried_forward"], 3)
+        self.assertEqual(balance["available"], 13)
+
+    def test_salary_slip_privacy_and_excel_samples(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+        FacultySalaryRate.objects.create(faculty_id=self.teacher.id, og_code="TEST",
+            effective_month="2026-11-01", monthly_amount=Decimal("30000.00"))
+        client = self.as_user(self.teacher)
+        report = self.get("reports", f"academic/salary?month=2026-11&faculty_id={self.admin.id}", client=client)["data"]
+        self.assertEqual(report["rows"][3][1], 30000)
+        self.get("reports", "academic/admissions", client=client, status=403)
+        self.get("reports", "upload-sample/staff-attendance", client=client, status=403)
+        response = self.client.get("/api/reports/upload-sample/lesson-plan-lectures")
+        workbook = load_workbook(BytesIO(b"".join(response.streaming_content)), read_only=True)
+        try:
+            self.assertEqual(next(workbook.active.values), ("Unit", "Details", "LectureNo", "Reference",
+                                                            "TeachingMethod", "ScheduleDate", "COMapping", "Remarks"))
+        finally:
+            workbook.close()

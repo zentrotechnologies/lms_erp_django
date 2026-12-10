@@ -1,8 +1,11 @@
+from .academic_workspace import AcademicReport, UploadSampleWorkbook
 from . import views
 from django.urls import include, path
 
 
 urlpatterns = [
+    path("academic/<str:report>", AcademicReport.as_view()),
+    path("upload-sample/<str:sample>", UploadSampleWorkbook.as_view()),
 
     path('filter-college-report-api',views.FilterCollegeReportApi.as_view(), name='post'),
     path('get-college-report-counts-api',views.GetCollegeReportCountsApi.as_view(), name='post'),

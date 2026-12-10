@@ -1,3 +1,4 @@
+from schedule.leave_cover import lecture_faculty
 from django.shortcuts import render
 from rest_framework.response import Response
 from rest_framework.generics import GenericAPIView
@@ -6,10 +7,12 @@ from datetime import datetime, date, timedelta, time
 from django.utils import timezone
 from django.db import transaction
 from django.db.models import Q
-from adminauth.portal import PortalAuthentication
+from adminauth.portal import PortalAuthentication, person_name
 
 from .models import *
-from .staff_workspace import Coordinates, location_values
+from .staff_workspace import Coordinates, location_values, staff_today
+from .leave_rules import assigned_hod, leave_days, leave_balances, leave_years, validate_leave_balance
+from uuid import UUID, uuid4
 from master.models import *
 from candidate.models import *
 from candidate.serializers import *
@@ -78,7 +81,7 @@ def _enrich_leave_item(item):
     if applicant_id not in (None, ""):
         applicant = UserAdmin.objects.filter(id=applicant_id).first()
         if applicant is not None:
-            item['applicant_name'] = applicant.name or (applicant.first_name + ' ' + applicant.last_name).strip()
+            item['applicant_name'] = person_name(applicant)
         else:
             item['applicant_name'] = None
     else:
@@ -87,11 +90,13 @@ def _enrich_leave_item(item):
         ref = item.get(key)
         if ref not in (None, ""):
             ref_user = UserAdmin.objects.filter(id=ref).first()
-            item[name_key] = (ref_user.name or (ref_user.first_name + ' ' + ref_user.last_name).strip()) if ref_user else None
+            item[name_key] = (person_name(ref_user)) if ref_user else None
         else:
             item[name_key] = None
     if item.get('status') not in (None, ""):
         item['status'] = str(item['status']).upper()
+    item['admin_status'] = item['hr_status'] if item['hr_status'] != 'NA' else 'PENDING'
+    item['can_edit'] = item.get('status') == 'PENDING' and not item.get('reviewed_at') and item.get('hod_status') == 'PENDING' and item['admin_status'] == 'PENDING'
     item['adjacent_lectures'] = _adjacent_lectures_for(item.get('id'))
     return item
 
@@ -99,7 +104,7 @@ def _enrich_leave_item(item):
 def _faculty_display(user_obj):
     if user_obj is None:
         return None
-    return user_obj.name or (user_obj.first_name + ' ' + user_obj.last_name).strip()
+    return person_name(user_obj)
 
 
 def _subject_name(subject_id):
@@ -109,198 +114,136 @@ def _subject_name(subject_id):
     return subj.subject_name if subj is not None else None
 
 
-def _active_template_ids():
-    return list(TimetableTemplate.objects.filter(is_active=True).values_list('id', flat=True))
-
-
-def _affected_lecture_slots(faculty_id, start_date, end_date):
-    if start_date is None or end_date is None or start_date > end_date:
+def _lectures_for_range(org, faculty_id, start, end):
+    if start is None or end is None or start > end:
         return []
-    template_ids = _active_template_ids()
-    if not template_ids:
-        return []
-    slots = list(TimetableSlot.objects.filter(
-        timetable_template_id__in=template_ids,
-        faculty_id=str(faculty_id),
-        is_active=True
-    ))
-    rows = []
-    one_day = timedelta(days=1)
-    cur = start_date
-    while cur <= end_date:
-        weekday = cur.weekday()
-        for s in slots:
-            if s.day_of_week == weekday:
-                rows.append({
-                    'date': cur,
-                    'weekday': weekday,
-                    'period_number': s.period_number,
-                    'start_time': s.start_time,
-                    'end_time': s.end_time,
-                    'slot_id': s.id,
-                    'subject_id': s.course_id,
-                })
-        cur += one_day
-    rows.sort(key=lambda r: (r['date'], r['period_number']))
-    return rows
+    templates = TimetableTemplate.objects.filter(
+        Q(effective_from__isnull=True) | Q(effective_from__lte=end),
+        Q(effective_to__isnull=True) | Q(effective_to__gte=start), og_code=org, isActive=True,
+    ).in_bulk()
+    slots = TimetableSlot.objects.filter(
+        timetable_template_id__in=templates, og_code=org, isActive=True,
+    ).exclude(Q(subject_id__isnull=True) | Q(subject_id="") | Q(faculty_id=""))
+    if faculty_id:
+        slots = slots.filter(faculty_id=str(faculty_id))
+    slots = list(slots.order_by("start_time", "period_number", "id"))
+    holidays = set(AttendanceHoliday.objects.filter(
+        Q(og_code=org) | Q(og_code__isnull=True), isActive=True, holiday_date__range=(start, end),
+    ).values_list("holiday_date", flat=True))
+    results = []
+    day = start
+    while day <= end:
+        if day not in holidays:
+            for slot in slots:
+                template = templates[slot.timetable_template_id]
+                if slot.day_of_week == day.weekday() and (
+                    not template.effective_from or template.effective_from <= day
+                ) and (not template.effective_to or template.effective_to >= day):
+                    results.append((day, slot))
+        day += timedelta(days=1)
+    return results
 
 
-def _faculty_on_leave_on(leave_date):
-    return set(str(x.applicant_id) for x in LeaveApplication.objects.filter(
-        isActive=True,
-        status__in=('PENDING', 'APPROVED'),
-        start_date__lte=leave_date,
-        end_date__gte=leave_date,
-    ))
+def _affected_lecture_slots(org, faculty_id, start_date, end_date):
+    recorded = set(LectureEntry.objects.filter(
+        og_code=org, faculty_id=str(faculty_id), isActive=True, lecture_date__range=(start_date, end_date),
+    ).values_list("lecture_date", "timetable_slot_id"))
+    return [(day, slot) for day, slot in _lectures_for_range(org, faculty_id, start_date, end_date)
+            if (day, slot.id) not in recorded]
 
 
-def _adjacent_candidates(faculty_id, lecture_date, period_number):
-    template_ids = _active_template_ids()
-    busy = set()
-    if template_ids:
-        for s in TimetableSlot.objects.filter(
-                timetable_template_id__in=template_ids,
-                day_of_week=lecture_date.weekday(),
-                period_number=period_number,
-                is_active=True):
-            busy.add(str(s.faculty_id))
-    leave_absent = _faculty_on_leave_on(lecture_date)
-    already_used = set()
-    for row in LeaveAdjacentLecture.objects.filter(
-            lecture_date=lecture_date,
-            period_number=period_number,
-            status__in=('PENDING', 'RESCHEDULED'),
-            isActive=True):
-        already_used.add(str(row.adjacent_faculty_id))
-    candidates = []
-    for u in UserAdmin.objects.filter(user_type=5, isActive=True):
-        if str(u.id) == str(faculty_id):
-            continue
-        if str(u.id) in busy or str(u.id) in leave_absent or str(u.id) in already_used:
-            continue
-        candidates.append({
-            'faculty_id': str(u.id),
-            'faculty_name': _faculty_display(u),
-        })
-    candidates.sort(key=lambda c: (c['faculty_name'] or '').lower())
-    return candidates
+def _times_conflict(first, second):
+    def times(slot):
+        return tuple(_parse_clock(value, "time", date(2000, 1, 1))[0]
+                     for value in (slot.start_time, slot.end_time))
+
+    start, end = times(first)
+    other_start, other_end = times(second)
+    return (start < other_end and other_start < end) if all((start, end, other_start, other_end)) else (
+        first.period_number == second.period_number
+    )
+
+
+def _adjacent_candidates(org, faculty_id, day, slot, current_leave=None):
+    busy = {str(other.faculty_id) for _, other in _lectures_for_range(org, None, day, day)
+            if _times_conflict(slot, other)}
+    busy.update(LeaveApplication.objects.filter(
+        og_code=org, isActive=True, status__in=("PENDING", "APPROVED"),
+        start_date__lte=day, end_date__gte=day,
+    ).exclude(pk=current_leave).values_list("applicant_id", flat=True))
+    covers = list(LeaveAdjacentLecture.objects.filter(
+        og_code=org, lecture_date=day, status__in=("PENDING", "RESCHEDULED"), isActive=True,
+    ).exclude(leave_application_id=str(current_leave)).values_list("slot_id", "adjacent_faculty_id"))
+    cover_slots = TimetableSlot.objects.filter(og_code=org, pk__in=[pk for pk, _ in covers]).in_bulk()
+    busy.update(substitute for pk, substitute in covers if pk in cover_slots and _times_conflict(slot, cover_slots[pk]))
+    staff = UserAdmin.objects.filter(og_code=org, user_type=5, isActive=True, deactivate=False).exclude(pk=faculty_id)
+    return [{"faculty_id": str(employee.id), "faculty_name": _faculty_display(employee)}
+            for employee in staff.order_by("first_name", "last_name", "id") if str(employee.id) not in busy]
 
 
 def _adjacent_lectures_for(leave_id):
-    if leave_id in (None, ""):
-        return []
-    result = []
-    for row in LeaveAdjacentLecture.objects.filter(leave_application_id=str(leave_id), isActive=True).order_by('lecture_date', 'period_number'):
-        adjacent = UserAdmin.objects.filter(id=row.adjacent_faculty_id).first()
-        result.append({
-            'lecture_date': row.lecture_date,
-            'lecture_no': row.period_number,
-            'subject_id': row.subject_id,
-            'subject_name': _subject_name(row.subject_id),
-            'primary_faculty_id': row.primary_faculty_id,
-            'adjacent_faculty_id': str(row.adjacent_faculty_id),
-            'adjacent_faculty_name': _faculty_display(adjacent),
-            'status': str(row.status).upper(),
-        })
-    return result
+    return [{
+        "slot_id": row.slot_id, "lecture_date": row.lecture_date, "lecture_no": row.period_number,
+        "subject_id": row.subject_id, "subject_name": _subject_name(row.subject_id),
+        "primary_faculty_id": row.primary_faculty_id, "adjacent_faculty_id": row.adjacent_faculty_id,
+        "adjacent_faculty_name": _faculty_display(UserAdmin.objects.filter(pk=row.adjacent_faculty_id, og_code=row.og_code).first()),
+        "status": row.status,
+    } for row in LeaveAdjacentLecture.objects.filter(leave_application_id=str(leave_id), isActive=True)
+        .order_by("lecture_date", "period_number")]
 
 
-def _validate_adjacent_assignments(faculty_id, start_date, end_date, raw_assignments):
-    affected = _affected_lecture_slots(faculty_id, start_date, end_date)
-    if not affected:
-        return [], None
-    if not raw_assignments:
-        return None, 'Please select an adjacent (substitute) faculty member for every lecture during the leave dates.'
-    affected_map = {(r['date'], r['period_number']): r for r in affected}
+def _validate_adjacent_assignments(org, faculty_id, start_date, end_date, raw_assignments, current_leave=None):
+    affected = {(day, slot.id): slot for day, slot in _affected_lecture_slots(org, faculty_id, start_date, end_date)}
     parsed = []
-    seen = set()
-    for assignment in raw_assignments:
-        if not isinstance(assignment, dict):
-            return None, 'adjacent_assignments must be a list of objects.'
-        a_date, err = _parse_date(assignment.get('date'), 'date')
-        if err:
-            return None, err
+    chosen = {}
+    # The organization row serializes concurrent cover reservations.
+    org_staff = UserAdmin.objects.filter(og_code=org, role__in=(1, 2, 3, 4), isActive=True).order_by("id")
+    list(org_staff.select_for_update().values_list("pk", flat=True)[:1])
+    for raw in raw_assignments:
+        if not isinstance(raw, dict):
+            return None, "Provide a substitute for every affected lecture."
+        day, error = _parse_date(raw.get("date"), "lecture date")
+        if error or day is None:
+            return None, error or "Lecture date is required."
+        slot_value = raw.get("slot_id")
         try:
-            period = int(assignment.get('lecture_no') if assignment.get('lecture_no') not in (None, '') else assignment.get('period_number'))
+            slot_id = int(slot_value)
+            staff_id = str(UUID(str(raw.get("faculty_id") or raw.get("adjacent_faculty_id"))))
         except (TypeError, ValueError):
-            return None, 'lecture_no must be a number.'
-        adjacent_id = assignment.get('faculty_id') or assignment.get('adjacent_faculty_id')
-        if adjacent_id in (None, ""):
-            return None, 'adjacent faculty id is required for %s lecture %s.' % (a_date, period)
-        key = (a_date, period)
-        if key not in affected_map:
-            return None, 'No lecture of the applicant on %s with lecture number %s.' % (a_date, period)
-        if key in seen:
-            return None, 'Duplicate assignment for %s lecture %s.' % (a_date, period)
-        adjacent_user = UserAdmin.objects.filter(id=str(adjacent_id), user_type=5, isActive=True).first()
-        if adjacent_user is None or str(adjacent_user.id) == str(faculty_id):
-            return None, 'Adjacent faculty not found for %s lecture %s.' % (a_date, period)
-        free_ids = {c['faculty_id'] for c in _adjacent_candidates(faculty_id, a_date, period)}
-        if str(adjacent_user.id) not in free_ids:
-            return None, 'Selected adjacent faculty has a lecture or leave at that time (%s lecture %s).' % (a_date, period)
-        slot = affected_map[key]
+            return None, "Select a valid lecture and substitute."
+        slot = affected.get((day, slot_id))
+        if slot is None or (day, slot_id) in chosen:
+            return None, "The substitute list contains a duplicate or a lecture outside the leave dates."
+        if staff_id not in {person["faculty_id"] for person in _adjacent_candidates(org, faculty_id, day, slot, current_leave)}:
+            return None, f"The selected substitute is unavailable on {day} for period {slot.period_number}."
+        if any(old_day == day and old_staff == staff_id and _times_conflict(slot, affected[(old_day, old_slot)])
+               for (old_day, old_slot), old_staff in chosen.items()):
+            return None, f"The same substitute is assigned to overlapping lectures on {day}."
+        chosen[day, slot_id] = staff_id
         parsed.append({
-            'lecture_date': a_date,
-            'period_number': period,
-            'subject_id': slot['subject_id'],
-            'slot_id': slot['slot_id'],
-            'primary_faculty_id': str(faculty_id),
-            'adjacent_faculty_id': str(adjacent_user.id),
+            "lecture_date": day, "period_number": slot.period_number, "slot_id": slot_id,
+            "subject_id": int(slot.subject_id) if str(slot.subject_id).isdigit() else None,
+            "primary_faculty_id": str(faculty_id), "adjacent_faculty_id": staff_id,
         })
-        seen.add(key)
-    missing = [key for key in affected_map if key not in seen]
-    if missing:
-        lines = '\n'.join('    %s  -  lecture no %s' % (k[0], k[1]) for k in sorted(missing))
-        return None, 'Please select an adjacent faculty member for every lecture:\n' + lines
+    if set(chosen) != set(affected):
+        return None, "Select a substitute for every affected lecture before submitting."
     return parsed, None
 
 
-def _reschedule_approved_leave(leave_obj):
-    rows = LeaveAdjacentLecture.objects.filter(
-        leave_application_id=str(leave_obj.id), status='PENDING', isActive=True)
-    log = []
-    for row in rows:
-        slot = TimetableSlot.objects.filter(id=row.slot_id, is_active=True).first() if row.slot_id else None
-        template = TimetableTemplate.objects.filter(id=slot.timetable_template_id, is_active=True).first() if slot else None
-        if slot is None or template is None:
-            continue
-        entry = LectureEntry.objects.filter(
-            lecture_date=row.lecture_date,
-            timetable_slot_id=slot.id,
-            faculty_id=row.adjacent_faculty_id,
-            isActive=True).first()
-        defaults = {
-            'academic_year_id': template.academic_year_id,
-            'class_group_id': template.class_group_id,
-            'course_id': row.subject_id,
-            'start_time': slot.start_time,
-            'end_time': slot.end_time,
-            'topic': _subject_name(row.subject_id) or 'Class',
-            'lecture_status': 'RESCHEDULED',
-            'remarks': 'Substitute for leave #%s (%s)' % (leave_obj.id, row.primary_faculty_id),
-            'created_by': str(leave_obj.applicant_id),
-        }
-        if entry is None:
-            LectureEntry.objects.create(
-                faculty_id=row.adjacent_faculty_id,
-                timetable_slot_id=slot.id,
-                lecture_date=row.lecture_date,
-                **defaults)
-        else:
-            for field, value in defaults.items():
-                setattr(entry, field, value)
-            entry.save()
-        row.status = 'RESCHEDULED'
-        row.updatedBy = str(leave_obj.applicant_id)
-        row.save()
-        log.append('moved lecture %s on %s to %s' % (row.period_number, row.lecture_date, row.adjacent_faculty_id))
-    return log
+def _leave_locked(leave):
+    return (leave.status != "PENDING" or leave.reviewed_at is not None
+            or leave.hod_status in ("APPROVED", "REJECTED") or leave.hr_status in ("APPROVED", "REJECTED"))
+
+
+def _may_view_leave(actor, leave):
+    return _is_admin_user(actor) or str(actor.id) in (str(leave.applicant_id), str(leave.hod_id))
 
 
 class ApplyLeave(GenericAPIView):
     authentication_classes=[UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
+    @transaction.atomic
     def post(self, request):
         request_data, error_response = handle_request_body(request)
         if error_response:
@@ -310,6 +253,7 @@ class ApplyLeave(GenericAPIView):
         if applicant is None:
             return _error_response(request, 'logged in user not found')
 
+        applicant = UserAdmin.objects.select_for_update().get(pk=applicant.pk)
         error, payload = _build_leave_payload(request, request_data, applicant)
         if error:
             return error
@@ -332,46 +276,15 @@ class ApplyLeave(GenericAPIView):
         return _error_response(request, 'Leave not applied.', serializer.errors)
 
 
-class SaveLeave(GenericAPIView):
-    authentication_classes=[UserAdminJWTAuthentication]
-    permission_classes = (permissions.IsAuthenticated,)
-
-    def post(self, request):
-        request_data, error_response = handle_request_body(request)
-        if error_response:
-            return error_response
-
-        applicant = _requesting_admin(request)
-        if applicant is None:
-            return _error_response(request, 'logged in user not found')
-
-        error, payload = _build_leave_payload(request, request_data, applicant)
-        if error:
-            return error
-
-        serializer = LeaveApplicationSerializer(data=payload['data'])
-        if serializer.is_valid():
-            leave_obj = serializer.save()
-            for assignment in payload['parsed_adjacent']:
-                LeaveAdjacentLecture.objects.create(
-                    leave_application_id=str(leave_obj.id),
-                    createdBy=str(applicant.id),og_code=str(request.user.og_code),
-                    **assignment)
-            item = serializer.data.copy()
-            _enrich_leave_item(item)
-            return _final_response(request, {
-                "n": 1,
-                'msg': 'Leave saved successfully.',
-                'data': item
-            })
-        return _error_response(request, 'Leave could not be saved.', serializer.errors)
+class SaveLeave(ApplyLeave):
+    pass
 
 
-def _build_leave_payload(request, request_data, applicant):
+def _build_leave_payload(request, request_data, applicant, existing=None):
     leave_type = request_data.get('leave_type')
     type_obj = None
     if leave_type not in (None, ""):
-        type_obj = LeaveType.objects.filter(leave_type_name__iexact=str(leave_type), isActive=True,).first()
+        type_obj = LeaveType.objects.filter(leave_type_name__iexact=str(leave_type), isActive=True, og_code=applicant.og_code,).first()
         if type_obj is None:
             return _error_response(request, 'leave_type is not in the leave types master.'), None
         leave_type = type_obj.leave_type_name
@@ -398,42 +311,20 @@ def _build_leave_payload(request, request_data, applicant):
         return _error_response(request, 'end_date must be on or after start_date.'), None
     if day_type == 'Half Day' and start_date != end_date:
         return _error_response(request, 'Half Day leave must have the same start_date and end_date.'), None
-    number_of_days = 0.5 if day_type == 'Half Day' else (end_date - start_date).days + 1
+    number_of_days = leave_days(start_date, end_date, day_type)
     if number_of_days <= 0:
         return _error_response(request, 'number_of_days must be greater than zero.'), None
     if reason in (None, ""):
         return _error_response(request, 'reason is required.'), None
 
-    application_date, err = _parse_date(request_data.get('application_date'), 'application_date')
-    if err:
-        return _error_response(request, err), None
+    balance_error = validate_leave_balance(applicant, type_obj, start_date, end_date, day_type, existing.id if existing else None)
+    if balance_error:
+        return _error_response(request, balance_error), None
 
-    document_url = None
-    uploaded_file = request.FILES.get('document') if hasattr(request, 'FILES') else None
-    if uploaded_file is not None:
-        try:
-            document_url = save_file(os.path.join(settings.MEDIA_ROOT, 'leave_documents'), uploaded_file, request)
-        except Exception:
-            return _error_response(request, 'Document could not be uploaded.'), None
-
-    hod_id = getattr(applicant, 'reporting_to', None)
-    if hod_id in (None, ""):
-        return _error_response(request, 'No HOD (reporting_to) configured for this user.'), None
-
-    
-    hod_user = UserAdmin.objects.filter(id=hod_id, isActive=True).first()
-    if hod_user is None:
-        return _error_response(request, 'HOD user (reporting_to) not found.'), None
-    hod_id = str(hod_id)
-
-    hr_user = UserAdmin.objects.filter(role_code='hr', isActive=True).order_by('createdAt').first()
-    hr_id = str(hr_user.id) if hr_user is not None else None
-
-    admin_user = (UserAdmin.objects.filter(role_code='superadmin', isActive=True).order_by('createdAt').first()
-                  or UserAdmin.objects.filter(role_code='admin', isActive=True).order_by('createdAt').first()
-                  or UserAdmin.objects.filter(role__in=(1, 2, 3, 4), isActive=True).order_by('createdAt').first())
-    admin_id = str(admin_user.id) if admin_user is not None else None
-
+    application_date = existing.application_date if existing else staff_today()
+    document_url = existing.document if existing else None
+    hod = assigned_hod(applicant)
+    hod_id = str(hod.id) if hod else None
     raw_assignments = request_data.get('adjacent_assignments')
     if raw_assignments in (None, ""):
         raw_assignments = request_data.get('adjacent')
@@ -447,12 +338,20 @@ def _build_leave_payload(request, request_data, applicant):
     if not isinstance(raw_assignments, list):
         return _error_response(request, 'adjacent_assignments must be a list.'), None
 
-    parsed_adjacent, adj_err = _validate_adjacent_assignments(str(applicant.id), start_date, end_date, raw_assignments)
+    parsed_adjacent, adj_err = _validate_adjacent_assignments(applicant.og_code, str(applicant.id), start_date, end_date, raw_assignments, existing.id if existing else None)
     if adj_err:
         return _error_response(request, adj_err), None
 
+    uploaded_file = request.FILES.get("document")
+    if uploaded_file:
+        try:
+            uploaded_file.name = f"{uuid4().hex}_{sanitize_filename(uploaded_file.name)}"
+            document_url = save_file(os.path.join(settings.MEDIA_ROOT, "leave_documents"), uploaded_file, request)
+        except OSError:
+            return _error_response(request, "Document could not be uploaded."), None
+
     data = {
-        'applicant_type': request_data.get('applicant_type') or 'faculty',
+        'applicant_type': 'faculty',
         'applicant_id': str(applicant.id),
         'leave_type': leave_type,
         'start_date': start_date,
@@ -463,12 +362,13 @@ def _build_leave_payload(request, request_data, applicant):
         'application_date': application_date,
         'document': document_url,
         'hod_id': hod_id,
-        'hr_id': hr_id,
-        'admin_id': admin_id,
+        'hr_id': None,
+        'admin_id': None,
         'status': 'PENDING',
         'approval_level': 'HOD',
         'hod_status': 'PENDING',
-        'hr_status': 'PENDING' if hr_id not in (None, "") else 'NA',
+        'hr_status': 'PENDING',
+        'og_code': applicant.og_code,
         'createdBy': str(applicant.id),
     }
     return None, {'data': data, 'parsed_adjacent': parsed_adjacent}
@@ -495,8 +395,10 @@ class LeaveList(GenericAPIView):
         is_admin = _is_admin_user(applicant)
         qs = LeaveApplication.objects.filter(isActive=True,og_code=str(request.user.og_code))
 
-        if not is_admin:
+        if request_data.get("mine") in (True, "1", 1):
             qs = qs.filter(applicant_id=str(applicant.id))
+        elif not is_admin:
+            qs = qs.filter(Q(applicant_id=str(applicant.id)) | Q(hod_id=str(applicant.id)))
         else:
             applicant_id = request_data.get('applicant_id')
             if applicant_id not in (None, ""):
@@ -515,6 +417,14 @@ class LeaveList(GenericAPIView):
         result = []
         for item in LeaveApplicationSerializer(qs.order_by('-createdAt'), many=True).data:
             _enrich_leave_item(item)
+            owner = item["applicant_id"] == str(applicant.id)
+            item["can_edit"] = owner and item["can_edit"]
+            item["review_stages"] = []
+            if not owner and item["status"] == "PENDING":
+                if item["hod_status"] == "PENDING" and (item.get("hod_id") == str(applicant.id) or (is_admin and not item.get("hod_id"))):
+                    item["review_stages"].append("HOD")
+                if is_admin and item["admin_status"] == "PENDING":
+                    item["review_stages"].append("ADMIN")
             result.append(item)
         return _final_response(request, {
             "n": 1,
@@ -544,7 +454,7 @@ class LeaveDetails(GenericAPIView):
         if leave_obj is None:
             return _error_response(request, 'Leave not found.')
 
-        if not _is_admin_user(applicant) and str(leave_obj.applicant_id) != str(applicant.id):
+        if not _may_view_leave(applicant, leave_obj):
             return _error_response(request, 'You are not allowed to view this leave.')
 
         item = LeaveApplicationSerializer(leave_obj).data
@@ -557,297 +467,165 @@ class LeaveDetails(GenericAPIView):
 
 
 class UpdateLeave(GenericAPIView):
-    authentication_classes=[UserAdminJWTAuthentication]
+    authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
+    @transaction.atomic
     def post(self, request):
-        request_data, error_response = handle_request_body(request)
-        if error_response:
-            return error_response
+        data, error = handle_request_body(request)
+        if error:
+            return error
+        actor = _requesting_admin(request)
+        leave = _editable_leave(request, actor, data.get("id"))
+        if leave is None:
+            return _error_response(request, "Leave is unavailable or has already been reviewed.")
+        employee = UserAdmin.objects.select_for_update().get(pk=leave.applicant_id, og_code=leave.og_code)
+        values = {field: data.get(field, getattr(leave, field)) for field in ("leave_type", "start_date", "end_date", "day_type", "reason")}
+        values["adjacent_assignments"] = data.get("adjacent_assignments", [
+            {"date": row.lecture_date, "slot_id": row.slot_id, "faculty_id": row.adjacent_faculty_id}
+            for row in LeaveAdjacentLecture.objects.filter(leave_application_id=str(leave.id), og_code=leave.og_code, isActive=True)
+        ])
+        error, payload = _build_leave_payload(request, values, employee, existing=leave)
+        if error:
+            return error
+        payload["data"]["createdBy"] = leave.createdBy
+        payload["data"]["updatedBy"] = str(actor.id)
+        serializer = LeaveApplicationSerializer(leave, data=payload["data"], partial=True)
+        if not serializer.is_valid():
+            return _error_response(request, "Leave not updated.", serializer.errors)
+        serializer.save()
+        LeaveAdjacentLecture.objects.filter(leave_application_id=str(leave.id), og_code=leave.og_code, isActive=True).update(isActive=False)
+        LeaveAdjacentLecture.objects.bulk_create([
+            LeaveAdjacentLecture(leave_application_id=str(leave.id), og_code=leave.og_code, createdBy=str(actor.id), **row)
+            for row in payload["parsed_adjacent"]
+        ])
+        return _final_response(request, {"n": 1, "msg": "Leave updated successfully.", "data": _enrich_leave_item(serializer.data.copy())})
 
-        leave_id = request_data.get('id')
-        if leave_id in (None, ""):
-            return _error_response(request, 'id is required.')
 
-        applicant = _requesting_admin(request)
-        if applicant is None:
-            return _error_response(request, 'logged in user not found')
-
-        leave_obj = LeaveApplication.objects.filter(id=leave_id, isActive=True,og_code=str(request.user.og_code)).first()
-        if leave_obj is None:
-            return _error_response(request, 'Leave not found.')
-
-        is_admin = _is_admin_user(applicant)
-        if not is_admin and str(leave_obj.applicant_id) != str(applicant.id):
-            return _error_response(request, 'You are not allowed to update this leave.')
-
-        data = {}
-        editable_fields = ('leave_type', 'reason', 'applicant_type')
-        for field in editable_fields:
-            if field in request_data:
-                data[field] = request_data.get(field)
-
-        if 'start_date' in request_data:
-            start_date, err = _parse_date(request_data.get('start_date'), 'start_date')
-            if err:
-                return _error_response(request, err)
-            data['start_date'] = start_date
-        if 'end_date' in request_data:
-            end_date, err = _parse_date(request_data.get('end_date'), 'end_date')
-            if err:
-                return _error_response(request, err)
-            data['end_date'] = end_date
-        if 'day_type' in request_data:
-            day_type = (request_data.get('day_type') or '').strip()
-            if day_type.lower() not in ('half day', 'full day'):
-                return _error_response(request, 'day_type must be Half Day or Full Day.')
-            data['day_type'] = 'Half Day' if day_type.lower() == 'half day' else 'Full Day'
-
-        new_start = data.get('start_date') or leave_obj.start_date
-        new_end = data.get('end_date') or leave_obj.end_date
-        new_day_type = data.get('day_type') or leave_obj.day_type or 'Full Day'
-        if new_start is not None and new_end is not None and new_start > new_end:
-            return _error_response(request, 'end_date must be on or after start_date.')
-        if new_start is not None and new_end is not None:
-            data['number_of_days'] = 0.5 if str(new_day_type).lower() == 'half day' else (new_end - new_start).days + 1
-
-        parsed_adjacent = None
-        pending_count = LeaveAdjacentLecture.objects.filter(
-            leave_application_id=str(leave_obj.id), status='PENDING', isActive=True,og_code=str(request.user.og_code)).count()
-        if str(leave_obj.status).upper() == 'PENDING':
-            raw_assignments = request_data.get('adjacent_assignments')
-            if raw_assignments in (None, ""):
-                raw_assignments = request_data.get('adjacent')
-            if isinstance(raw_assignments, str):
-                try:
-                    raw_assignments = json.loads(raw_assignments)
-                except Exception:
-                    return _error_response(request, 'adjacent_assignments must be a valid JSON array.')
-            if raw_assignments in (None, ""):
-                raw_assignments = []
-            if not isinstance(raw_assignments, list):
-                return _error_response(request, 'adjacent_assignments must be a list.')
-            affected_slots = _affected_lecture_slots(str(leave_obj.applicant_id), new_start, new_end)
-            if raw_assignments:
-                parsed_adjacent, adj_err = _validate_adjacent_assignments(str(leave_obj.applicant_id), new_start, new_end, raw_assignments)
-                if adj_err:
-                    return _error_response(request, adj_err)
-            elif affected_slots and pending_count == 0:
-                return _error_response(request, 'Please provide adjacent_assignments covering every lecture in the leave date range.')
-
-        serializer = LeaveApplicationSerializer(leave_obj, data=data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            if parsed_adjacent is not None:
-                LeaveAdjacentLecture.objects.filter(leave_application_id=str(leave_obj.id), status='PENDING',og_code=str(request.user.og_code)).update(isActive=False)
-                for assignment in parsed_adjacent:
-                    LeaveAdjacentLecture.objects.create(
-                        leave_application_id=str(leave_obj.id),
-                        createdBy=str(applicant.id),
-                        **assignment)
-            item = serializer.data.copy()
-            _enrich_leave_item(item)
-            return _final_response(request, {
-                "n": 1,
-                'msg': 'Leave updated successfully.',
-                'data': item
-            })
-        return _error_response(request, 'Leave not updated.', serializer.errors)
+def _editable_leave(request, actor, value):
+    if actor is None or not str(value).isdigit():
+        return None
+    leave = LeaveApplication.objects.select_for_update().filter(pk=value, og_code=request.user.og_code, isActive=True).first()
+    if leave and (str(actor.id) == leave.applicant_id or _is_admin_user(actor)) and not _leave_locked(leave):
+        return leave
+    return None
 
 
 class DeleteLeave(GenericAPIView):
-    authentication_classes=[UserAdminJWTAuthentication]
+    authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
+    @transaction.atomic
     def post(self, request):
-        request_data, error_response = handle_request_body(request)
-        if error_response:
-            return error_response
-
-        leave_id = request_data.get('id')
-        if leave_id in (None, ""):
-            return _error_response(request, 'id is required.')
-
-        applicant = _requesting_admin(request)
-        if applicant is None:
-            return _error_response(request, 'logged in user not found')
-
-        leave_obj = LeaveApplication.objects.filter(id=leave_id, isActive=True,og_code=str(request.user.og_code)).first()
-        if leave_obj is None:
-            return _error_response(request, 'Leave not found.')
-
-        is_admin = _is_admin_user(applicant)
-        if not is_admin and str(leave_obj.applicant_id) != str(applicant.id):
-            return _error_response(request, 'You are not allowed to delete this leave.')
-
-        leave_obj.isActive = False
-        leave_obj.save()
-        LeaveAdjacentLecture.objects.filter(leave_application_id=str(leave_id),og_code=str(request.user.og_code)).update(isActive=False)
-        return _final_response(request, {
-            "n": 1,
-            'msg': 'Leave deleted successfully.',
-            'data': {}
-        })
+        data, error = handle_request_body(request)
+        if error:
+            return error
+        leave = _editable_leave(request, _requesting_admin(request), data.get("id"))
+        if leave is None:
+            return _error_response(request, "Leave is unavailable or has already been reviewed.")
+        leave.isActive = False
+        leave.updatedBy = str(request.user.id)
+        leave.save(update_fields=["isActive", "updatedBy"])
+        LeaveAdjacentLecture.objects.filter(leave_application_id=str(leave.id), og_code=leave.og_code).update(isActive=False)
+        return _final_response(request, {"n": 1, "msg": "Leave deleted successfully.", "data": {}})
 
 
 class ReviewLeave(GenericAPIView):
-    authentication_classes=[UserAdminJWTAuthentication]
+    authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
+    @transaction.atomic
     def post(self, request):
-        request_data, error_response = handle_request_body(request)
-        if error_response:
-            return error_response
-
-        leave_id = request_data.get('id')
-        if leave_id in (None, ""):
-            return _error_response(request, 'id is required.')
-
+        data, error = handle_request_body(request)
+        if error:
+            return error
         reviewer = _requesting_admin(request)
-        if reviewer is None:
-            return _error_response(request, 'logged in user not found')
-
-        leave_obj = LeaveApplication.objects.filter(id=leave_id, isActive=True,og_code=str(request.user.og_code)).first()
-        if leave_obj is None:
-            return _error_response(request, 'Leave not found.')
-
-        if str(leave_obj.applicant_id) == str(reviewer.id):
-            return _error_response(request, 'You cannot review your own leave.')
-
-        if str(leave_obj.status).upper() != 'PENDING':
-            return _error_response(request, 'Only pending leaves can be reviewed.')
-
-        level = (request_data.get('level') or 'HOD').strip().upper()
-        if level not in ('HOD', 'HR'):
-            return _error_response(request, 'level must be HOD or HR.')
-        if level == 'HR' and str(leave_obj.approval_level).upper() != 'HR':
-            return _error_response(request, 'Leave has not reached HR yet.')
-
-        new_status = str(request_data.get('status') or '').strip().upper()
-        if new_status not in ('APPROVED', 'REJECTED'):
-            return _error_response(request, 'status must be APPROVED or REJECTED.')
-
-        required_approver = leave_obj.hr_id if level == 'HR' else leave_obj.hod_id
-        is_admin = _is_admin_user(reviewer)
-        if not is_admin and (required_approver in (None, "") or str(required_approver) != str(reviewer.id)):
-            return _error_response(request, 'You are not the assigned %s for this leave.' % level)
-
-        review_remarks = request_data.get('review_remarks')
-        leave_obj.reviewed_by = str(reviewer.id)
-        leave_obj.reviewed_at = timezone.now()
-        leave_obj.review_remarks = review_remarks
-        leave_obj.updatedBy = str(reviewer.id)
-
-        if level == 'HOD':
-            leave_obj.hod_status = new_status
-            if new_status == 'APPROVED':
-                if leave_obj.hr_id not in (None, ""):
-                    leave_obj.approval_level = 'HR'
-                    leave_obj.status = 'PENDING'
-                else:
-                    leave_obj.approval_level = 'APPROVED'
-                    leave_obj.status = 'APPROVED'
-            else:
-                leave_obj.approval_level = new_status
-                leave_obj.status = new_status
+        level = str(data.get("level") or "").upper()
+        level = "ADMIN" if level == "HR" else level
+        decision = str(data.get("status") or "").upper()
+        if not str(data.get("id")).isdigit() or level not in ("HOD", "ADMIN") or decision not in ("APPROVED", "REJECTED"):
+            return _error_response(request, "Select a leave application, review stage, and decision.")
+        leave = LeaveApplication.objects.select_for_update().filter(
+            pk=data["id"], og_code=request.user.og_code, isActive=True, status="PENDING",
+        ).first()
+        if reviewer is None or leave is None or str(reviewer.id) == leave.applicant_id:
+            return _error_response(request, "This leave is unavailable for review.")
+        admin = _is_admin_user(reviewer)
+        employee = UserAdmin.objects.filter(pk=leave.applicant_id, og_code=leave.og_code).first()
+        if employee is None:
+            return _error_response(request, "Employee not found.")
+        hod = assigned_hod(employee)
+        if level == "HOD":
+            allowed = str(reviewer.id) == str(hod.id) if hod else admin
+            field = "hod_status"
         else:
-            leave_obj.hr_status = new_status
-            if new_status == 'APPROVED':
-                leave_obj.approval_level = 'APPROVED'
-                leave_obj.status = 'APPROVED'
-            else:
-                leave_obj.approval_level = new_status
-                leave_obj.status = new_status
-        leave_obj.save()
-
-        if str(leave_obj.status).upper() == 'APPROVED':
-            _reschedule_approved_leave(leave_obj)
-
-        item = LeaveApplicationSerializer(leave_obj).data
-        _enrich_leave_item(item)
-
-        if new_status == 'REJECTED':
-            message = 'Leave rejected by %s.' % level
-        elif level == 'HOD':
-            message = 'Leave approved by HOD%s.' % (' , pending HR approval' if str(leave_obj.status).upper() == 'PENDING' else '')
+            allowed = admin
+            field = "hr_status"
+        if not allowed or getattr(leave, field) in ("APPROVED", "REJECTED"):
+            return _error_response(request, "You cannot act on this review stage.")
+        setattr(leave, field, decision)
+        cover_rows = LeaveAdjacentLecture.objects.filter(leave_application_id=str(leave.id), og_code=leave.og_code, isActive=True)
+        if decision == "REJECTED":
+            leave.status = leave.approval_level = "REJECTED"
+            cover_rows.update(status="REJECTED")
+        elif leave.hod_status == "APPROVED" and leave.hr_status == "APPROVED":
+            _, cover_error = _validate_adjacent_assignments(leave.og_code, leave.applicant_id, leave.start_date, leave.end_date, [
+                {"date": cover.lecture_date, "slot_id": cover.slot_id, "faculty_id": cover.adjacent_faculty_id}
+                for cover in cover_rows
+            ], leave.id)
+            if cover_error:
+                return _error_response(request, cover_error)
+            leave.status = leave.approval_level = "APPROVED"
+            cover_rows.update(status="RESCHEDULED")
         else:
-            message = 'Leave approved successfully.'
-        return _final_response(request, {
-            "n": 1,
-            'msg': message,
-            'data': item
-        })
+            leave.approval_level = "ADMIN" if leave.hod_status == "APPROVED" else "HOD"
+        if level == "HOD":
+            leave.hod_id = str(reviewer.id)
+        else:
+            leave.admin_id = str(reviewer.id)
+        leave.reviewed_by = leave.updatedBy = str(reviewer.id)
+        leave.reviewed_at = timezone.now()
+        leave.review_remarks = str(data.get("review_remarks") or "")
+        leave.save()
+        message = {
+            "REJECTED": "Leave rejected.", "APPROVED": "Leave approved.",
+            "PENDING": f"{level} approval recorded. Waiting for {leave.approval_level} approval.",
+        }[leave.status]
+        return _final_response(request, {"n": 1, "msg": message, "data": _enrich_leave_item(LeaveApplicationSerializer(leave).data.copy())})
 
 
 class LeaveTimetable(GenericAPIView):
-    authentication_classes=[UserAdminJWTAuthentication]
+    authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
     def post(self, request):
-        request_data, error_response = handle_request_body(request)
-        if error_response:
-            return error_response
-
-        user = _requesting_admin(request)
-        if user is None:
-            return _error_response(request, 'logged in user not found')
-
-        leave_id = request_data.get('leave_id')
-        faculty_id = request_data.get('faculty_id')
-        applied_store = {}
-
-        if leave_id not in (None, ""):
-            leave_obj = LeaveApplication.objects.filter(id=leave_id, isActive=True,og_code=str(request.user.og_code)).first()
-            if leave_obj is None:
-                return _error_response(request, 'Leave not found.')
-            if not _is_admin_user(user) and str(leave_obj.applicant_id) != str(user.id):
-                return _error_response(request, 'You are not allowed to view this leave.')
-            faculty_id = str(leave_obj.applicant_id)
-            start_date, end_date = leave_obj.start_date, leave_obj.end_date
-            for row in LeaveAdjacentLecture.objects.filter(leave_application_id=str(leave_id), isActive=True,og_code=str(request.user.og_code)):
-                applied_store[(row.lecture_date, row.period_number)] = str(row.adjacent_faculty_id)
-        else:
-            if request_data.get('start_date') in (None, ""):
-                return _error_response(request, 'start_date is required (or pass leave_id).')
-            start_date, err = _parse_date(request_data.get('start_date'), 'start_date')
-            if err:
-                return _error_response(request, err)
-            end_date, err = _parse_date(request_data.get('end_date') or request_data.get('start_date'), 'end_date')
-            if err:
-                return _error_response(request, err)
-            if start_date > end_date:
-                return _error_response(request, 'end_date must be on or after start_date.')
-            if (end_date - start_date).days > 31:
-                return _error_response(request, 'Date range is too large (maximum 31 days).')
-            if faculty_id in (None, ""):
-                faculty_id = str(user.id)
-
-        if faculty_id in (None, ""):
-            return _error_response(request, 'Could not determine the faculty.')
-
-        faculty_user = UserAdmin.objects.filter(id=faculty_id, isActive=True,og_code=str(request.user.og_code)).first()
-        if faculty_user is None:
-            return _error_response(request, 'Faculty not found.')
-
-        result = []
-        for slot in _affected_lecture_slots(faculty_id, start_date, end_date):
-            result.append({
-                'date': slot['date'],
-                'lecture_no': slot['period_number'],
-                'start_time': slot['start_time'],
-                'end_time': slot['end_time'],
-                'subject_id': slot['subject_id'],
-                'subject_name': _subject_name(slot['subject_id']),
-                'faculty_id': str(faculty_id),
-                'faculty_name': _faculty_display(faculty_user),
-                'adjacent_candidates': _adjacent_candidates(faculty_id, slot['date'], slot['period_number']),
-                'selected_adjacent_faculty_id': applied_store.get((slot['date'], slot['period_number'])),
+        data, error = handle_request_body(request)
+        if error:
+            return error
+        actor = _requesting_admin(request)
+        if actor is None:
+            return _error_response(request, "Employee not found.")
+        start, start_error = _parse_date(data.get("start_date"), "Start date")
+        end, end_error = _parse_date(data.get("end_date"), "End date")
+        if start_error or end_error or start is None or end is None or end < start:
+            return _error_response(request, start_error or end_error or "Enter a valid date range.")
+        years = leave_years(actor.og_code)
+        if not years.filter(start_date__lte=start, end_date__gte=start).exists() or not years.filter(start_date__lte=end, end_date__gte=end).exists():
+            return _error_response(request, "Select dates within configured academic years.")
+        leave = None
+        if data.get("leave_id"):
+            leave = LeaveApplication.objects.filter(pk=data["leave_id"], og_code=actor.og_code, isActive=True).first()
+            if leave is None or leave.applicant_id != str(actor.id):
+                return _error_response(request, "Leave not found.")
+        current_leave = leave.id if leave else None
+        rows = []
+        for day, slot in _affected_lecture_slots(actor.og_code, actor.id, start, end):
+            rows.append({
+                "date": day, "slot_id": slot.id, "lecture_no": slot.period_number, "start_time": slot.start_time,
+                "end_time": slot.end_time, "subject_name": _subject_name(slot.subject_id),
+                "adjacent_candidates": _adjacent_candidates(actor.og_code, actor.id, day, slot, current_leave),
             })
-        return _final_response(request, {
-            "n": 1,
-            'msg': 'Leave timetable found successfully.',
-            'data': result
-        })
+        return _final_response(request, {"n": 1, "data": rows, "msg": "Leave timetable loaded."})
 
 
 class FacultyTimetable(GenericAPIView):
@@ -882,7 +660,9 @@ class FacultyTimetable(GenericAPIView):
             return _error_response(request, 'Faculty not found.')
 
         rows_map = {}
-        for slot in _affected_lecture_slots(faculty_id, start_date, end_date):
+        for day, meeting in _lectures_for_range(str(user.og_code), faculty_id, start_date, end_date):
+            slot = {'date': day, 'period_number': meeting.period_number, 'start_time': meeting.start_time,
+                    'end_time': meeting.end_time, 'subject_id': meeting.subject_id}
             key = (slot['date'], slot['period_number'])
             rows_map[key] = {
                 'date': slot['date'],
@@ -1565,7 +1345,7 @@ class MarkCandidateAttendance(GenericAPIView):
                 if slot is None:
                     raise ValueError("Timetable slot not found.")
 
-                if str(slot.faculty_id) != faculty_id:
+                if lecture_faculty(slot, attendance_date) != faculty_id:
                     raise ValueError(
                         "This lecture is not assigned to you."
                     )
@@ -1709,6 +1489,8 @@ class AddLeaveType(GenericAPIView):
             'leave_type_name': leave_type_name,
             'units': request_data.get('units') or 'Days',
             'description': request_data.get('description'),
+            'is_paid': request_data.get('is_paid'),
+            'og_code': request.user.og_code,
             'createdBy': str(admin.id),
         }
         serializer = LeaveTypeSerializer(data=data)
@@ -1738,10 +1520,10 @@ class LeaveTypeList(GenericAPIView):
     def _respond(self, request, request_data):
         if _requesting_admin(request) is None:
             return _error_response(request, 'logged in user not found')
-        qs = LeaveType.objects.filter(isActive=True)
+        qs = LeaveType.objects.filter(isActive=True, og_code=request.user.og_code)
         show_inactive = request_data.get('show_inactive')
         if str(show_inactive).lower() in ('1', 'true'):
-            qs = LeaveType.objects.all()
+            qs = LeaveType.objects.filter(og_code=request.user.og_code)
         result = LeaveTypeSerializer(qs.order_by('id'), many=True).data
         return _final_response(request, {
             "n": 1,
@@ -1765,7 +1547,7 @@ class UpdateLeaveType(GenericAPIView):
         type_id = request_data.get('id')
         if type_id in (None, ""):
             return _error_response(request, 'id is required.')
-        type_obj = LeaveType.objects.filter(id=type_id, isActive=True).first()
+        type_obj = LeaveType.objects.filter(id=type_id, isActive=True, og_code=request.user.og_code).first()
         if type_obj is None:
             return _error_response(request, 'Leave type not found.')
 
@@ -1776,11 +1558,17 @@ class UpdateLeaveType(GenericAPIView):
                 return _error_response(request, 'leave_type_name cannot be empty.')
             if LeaveType.objects.filter(leave_type_name__iexact=new_name).exclude(id=type_obj.id).exists():
                 return _error_response(request, 'Leave type already exists.')
+            if new_name != type_obj.leave_type_name and LeaveApplication.objects.filter(
+                og_code=request.user.og_code, leave_type__iexact=type_obj.leave_type_name,
+            ).exists():
+                return _error_response(request, "This leave type is already used. Add a new type to change its name.")
             data['leave_type_name'] = new_name
         if 'units' in request_data:
             data['units'] = request_data.get('units') or 'Days'
         if 'description' in request_data:
             data['description'] = request_data.get('description')
+        if 'is_paid' in request_data:
+            data['is_paid'] = request_data.get('is_paid')
         if 'isActive' in request_data:
             data['isActive'] = True if str(request_data.get('isActive')).lower() in ('1', 'true') else False
 
@@ -1810,7 +1598,7 @@ class DeleteLeaveType(GenericAPIView):
         type_id = request_data.get('id')
         if type_id in (None, ""):
             return _error_response(request, 'id is required.')
-        type_obj = LeaveType.objects.filter(id=type_id, isActive=True).first()
+        type_obj = LeaveType.objects.filter(id=type_id, isActive=True, og_code=request.user.og_code).first()
         if type_obj is None:
             return _error_response(request, 'Leave type not found.')
         type_obj.isActive = False
@@ -1844,11 +1632,11 @@ class AddLeaveAllotment(GenericAPIView):
         if academic_year_id in (None, ""):
             return _error_response(request, 'academic_year_id is required.')
 
-        if LeaveType.objects.filter(id=leave_type_id, isActive=True).count() == 0:
+        if not LeaveType.objects.filter(id=leave_type_id, isActive=True, og_code=request.user.og_code).exists():
             return _error_response(request, 'Leave type not found.')
-        if Designation.objects.filter(id=designation_id).count() == 0:
+        if Designation.objects.filter(id=designation_id, og_code=request.user.og_code).count() == 0:
             return _error_response(request, 'Designation not found.')
-        if AcademicYear.objects.filter(id=academic_year_id).count() == 0:
+        if AcademicYear.objects.filter(id=academic_year_id, og_code=request.user.og_code).count() == 0:
             return _error_response(request, 'Academic year not found.')
         if LeaveTypeAllotment.objects.filter(
                 leave_type_id=leave_type_id, designation_id=designation_id,
@@ -1858,6 +1646,9 @@ class AddLeaveAllotment(GenericAPIView):
         try:
             allowed = float(request_data.get('allowed') or 0)
             opening = float(request_data.get('opening_balance') or 0)
+            carry = float(request_data.get('carry_forward_cap') or 0)
+            if min(allowed, opening, carry) < 0:
+                return _error_response(request, 'Leave counts and carry-forward cap must be non-negative.')
         except (TypeError, ValueError):
             return _error_response(request, 'allowed and opening_balance must be numbers.')
 
@@ -1867,6 +1658,8 @@ class AddLeaveAllotment(GenericAPIView):
             'academic_year_id': academic_year_id,
             'allowed': allowed,
             'opening_balance': opening,
+            'carry_forward_cap': carry,
+            'og_code': request.user.og_code,
             'createdBy': str(admin.id),
         })
         if serializer.is_valid():
@@ -1897,7 +1690,7 @@ class LeaveAllotmentList(GenericAPIView):
     def _respond(self, request, request_data):
         if _requesting_admin(request) is None:
             return _error_response(request, 'logged in user not found')
-        qs = LeaveTypeAllotment.objects.filter(isActive=True)
+        qs = LeaveTypeAllotment.objects.filter(isActive=True, og_code=request.user.og_code)
         designation_id = request_data.get('designation_id')
         if designation_id not in (None, ""):
             qs = qs.filter(designation_id=designation_id)
@@ -1944,10 +1737,12 @@ class UpdateLeaveAllotment(GenericAPIView):
                 if checker.objects.filter(id=request_data.get(field),og_code=str(request.user.og_code)).count() == 0:
                     return _error_response(request, '%s not found.' % field)
                 data[field] = request_data.get(field)
-        for field in ('allowed', 'opening_balance'):
+        for field in ('allowed', 'opening_balance', 'carry_forward_cap'):
             if field in request_data and request_data.get(field) not in (None, ""):
                 try:
                     data[field] = float(request_data.get(field))
+                    if data[field] < 0:
+                        return _error_response(request, f'{field} must be non-negative.')
                 except (TypeError, ValueError):
                     return _error_response(request, '%s must be a number.' % field)
         if 'isActive' in request_data:
@@ -2002,74 +1797,20 @@ class DeleteLeaveAllotment(GenericAPIView):
 
 
 class MyLeaveBalance(GenericAPIView):
-    authentication_classes=[UserAdminJWTAuthentication]
+    authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
     def post(self, request):
-        request_data, error_response = handle_request_body(request)
-        if error_response:
-            return error_response
-        applicant = _requesting_admin(request)
-        if applicant is None:
-            return _error_response(request, 'logged in user not found')
-
-        designation_id = request_data.get('designation_id') or getattr(applicant, 'designation', None)
-        if designation_id in (None, ""):
-            return _error_response(request, 'Designation is not set for the logged in user. Please set the user designation or pass designation_id.')
-
-        academic_year_id = request_data.get('academic_year_id')
-        if academic_year_id in (None, ""):
-            year = AcademicYear.objects.filter(is_current=True,og_code=str(request.user.og_code)).first() or AcademicYear.objects.order_by('-id').first()
-            academic_year_id = year.id if year else None
-        if academic_year_id is None:
-            return _error_response(request, 'No academic year found.')
-
-        year = AcademicYear.objects.filter(id=academic_year_id,og_code=str(request.user.og_code)).first()
+        data, error = handle_request_body(request)
+        if error:
+            return error
+        employee = _requesting_admin(request)
+        if employee is None or not employee.designation:
+            return _error_response(request, "An employee designation is required for leave balances.")
+        years = leave_years(employee.og_code)
+        year = years.filter(pk=data["academic_year_id"]).first() if data.get("academic_year_id") else (
+            years.filter(start_date__lte=staff_today(), end_date__gte=staff_today()).last()
+        )
         if year is None:
-            return _error_response(request, 'Academic year not found.')
-        if Designation.objects.filter(id=designation_id,og_code=str(request.user.og_code)).count() == 0:
-            return _error_response(request, 'Designation not found.')
-
-        year_start = year.start_date
-        year_end = year.end_date
-
-        allotments = LeaveTypeAllotment.objects.filter(
-            designation_id=designation_id, academic_year_id=academic_year_id, isActive=True,og_code=str(request.user.og_code))
-        result = []
-        for allot in allotments:
-            ltype = LeaveType.objects.filter(id=allot.leave_type_id, isActive=True,og_code=str(request.user.og_code)).first()
-            if ltype is None:
-                continue
-            applications = LeaveApplication.objects.filter(
-                applicant_id=str(applicant.id), leave_type=ltype.leave_type_name,
-                status__in=['PENDING', 'APPROVED'], isActive=True,og_code=str(request.user.og_code))
-            if year_start is not None:
-                applications = applications.filter(end_date__gte=year_start)
-            if year_end is not None:
-                applications = applications.filter(start_date__lte=year_end)
-            planned = 0
-            for app in applications:
-                planned += float(app.number_of_days or 0)
-
-            allowed = float(allot.allowed or 0)
-            opening = float(allot.opening_balance or 0)
-            available = round(opening + allowed - planned, 2)
-
-            result.append({
-                'id': allot.id,
-                'leave_type_id': allot.leave_type_id,
-                'leave_type': ltype.leave_type_name,
-                'units': ltype.units,
-                'allowed': round(allowed, 2),
-                'planned': round(planned, 2),
-                'available': available,
-                'opening_balance': round(opening, 2),
-                'academic_year_id': academic_year_id,
-                'designation_id': designation_id,
-            })
-
-        return _final_response(request, {
-            "n": 1,
-            'msg': 'Leave balance found successfully.',
-            'data': result
-        })
+            return _error_response(request, "No configured academic year covers the selected date.")
+        return _final_response(request, {"n": 1, "data": leave_balances(employee, year), "msg": "Leave balances loaded."})

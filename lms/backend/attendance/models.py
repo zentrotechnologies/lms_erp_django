@@ -115,6 +115,7 @@ class LeaveTypeAllotment(TrackingModel):
     academic_year_id = models.BigIntegerField(db_index=True)
     allowed = models.DecimalField(max_digits=8, decimal_places=2, default=0)
     opening_balance = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    carry_forward_cap = models.DecimalField(max_digits=8, decimal_places=2, default=0)
     og_code = models.CharField(max_length=150, null=True, blank=True)
     class Meta:
         db_table = 'attendance_leave_type_allotment'
@@ -131,3 +132,10 @@ class FacultySalaryRate(TrackingModel):
         constraints = [
             models.UniqueConstraint(fields=("og_code", "faculty_id", "effective_month"), name="uniq_faculty_pay_month"),
         ]
+
+
+class LeaveDesignationChange(TrackingModel):
+    employee_id = models.UUIDField(db_index=True)
+    previous_designation_id = models.BigIntegerField(null=True)
+    effective_date = models.DateField()
+    og_code = models.CharField(max_length=150)

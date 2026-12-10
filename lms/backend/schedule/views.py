@@ -1,3 +1,4 @@
+from .leave_cover import assigned_slot_filter, lecture_faculty
 import uuid
 from collections import defaultdict
 from django.db import transaction
@@ -3750,8 +3751,9 @@ class GetFacultyLecturesForTheDay(GenericAPIView):
             academic_year_id=academic_year_id, isActive=True, og_code=og_code,
         )
         slots = TimetableSlot.objects.filter(
+            assigned_slot_filter(og_code, lecture_date, faculty_id),
             timetable_template_id__in=templates.values('id'), subject_id=str(subject_id),
-            day_of_week=lecture_date.weekday(), faculty_id=faculty_id, isActive=True, og_code=og_code,
+            day_of_week=lecture_date.weekday(), isActive=True, og_code=og_code,
         ).order_by('period_number', 'id')
         entries = dict(LectureEntry.objects.filter(
             timetable_slot_id__in=slots.values('id'), lecture_date=lecture_date,
@@ -3894,7 +3896,6 @@ class SaveNewLectureEntry(LectureEntryResponseView):
                     TimetableSlot.objects.select_for_update()
                     .filter(
                         id=values["timetable_slot_id"],
-                        faculty_id=faculty_id,
                         subject_id=str(values["subject_id"]),
                         isActive=True,
                         og_code=og_code,
@@ -3902,7 +3903,7 @@ class SaveNewLectureEntry(LectureEntryResponseView):
                     .first()
                 )
 
-                if slot is None:
+                if slot is None or lecture_faculty(slot, lecture_date) != faculty_id:
                     raise ValueError(
                         "Timetable lecture not found for this faculty "
                         "and subject."
@@ -3953,7 +3954,7 @@ class SaveNewLectureEntry(LectureEntryResponseView):
                     .filter(
                         **scope,
                         subject_id=values["subject_id"],
-                        prepared_by=faculty_id,
+                        prepared_by=str(slot.faculty_id),
                         isActive=True,
                         og_code=og_code,
                     )
@@ -4196,7 +4197,7 @@ class CompleteSavedLectureUnit(LectureEntryResponseView):
                 return self._respond(request, 0, 'This unit was not executed in the selected lecture')
 
             plan = LessonPlan.objects.select_for_update().filter(
-                pk=execution.lesson_plan_id, prepared_by=faculty_id, og_code=og_code, isActive=True,
+                pk=execution.lesson_plan_id, og_code=og_code, isActive=True,
             ).first()
             unit = LessonPlanUnit.objects.select_for_update().filter(
                 pk=unit_id, lesson_plan_id=execution.lesson_plan_id, og_code=og_code, isActive=True,
@@ -4308,7 +4309,7 @@ class GetStidentsListForTheLecture(GenericAPIView):
                 request, 0, "This lecture is not assigned to anyone."
             )
 
-        if not register_entry and str(slot.faculty_id) != faculty_id:
+        if not register_entry and lecture_faculty(slot, lecture_date) != faculty_id:
             return self._respond(
                 request, 0, "This lecture is not assigned to you."
             )
@@ -4748,7 +4749,7 @@ class ExecutedLectureEntryList(GenericAPIView):
                 "subject_name": subjects.get(subject_id, ""),
                 "timetable_slot_id": lecture.timetable_slot_id,
                 "attendance_available": bool(slot and slot.subject_id and (
-                    college_register or (slot.isActive and str(slot.faculty_id) == faculty_id)
+                    college_register or (slot.isActive and lecture.faculty_id == faculty_id)
                 )),
                 "lecture_type": slot.lecture_type if slot else "",
                 "period_number": slot.period_number if slot else None,

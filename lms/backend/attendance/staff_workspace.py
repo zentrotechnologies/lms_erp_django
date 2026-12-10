@@ -1,6 +1,11 @@
 import calendar
 import csv
 import io
+from itertools import islice
+from zipfile import BadZipFile
+
+from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 from datetime import datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -106,6 +111,36 @@ def require_admin(request):
     return request.user
 
 
+ATTENDANCE_IMPORT_HEADERS = (
+    "employee_code", "attendance_date", "check_in", "check_out",
+    "check_in_latitude", "check_in_longitude", "check_out_latitude", "check_out_longitude",
+)
+
+
+def attendance_import_rows(upload):
+    if upload.name.lower().endswith(".xlsx"):
+        workbook = load_workbook(upload, read_only=True, data_only=True)
+        try:
+            sheet = workbook.active
+            if sheet is None:
+                return []
+            rows = sheet.iter_rows(max_col=len(ATTENDANCE_IMPORT_HEADERS), values_only=True)
+            headers = tuple(next(rows, ()))
+            if headers != ATTENDANCE_IMPORT_HEADERS:
+                raise ValueError("Invalid worksheet headers")
+            return [
+                {key: (value.date() if key == "attendance_date" and isinstance(value, datetime) else value)
+                 for key, value in zip(headers, row)}
+                for row in islice(rows, 2001) if any(value is not None for value in row)
+            ]
+        finally:
+            workbook.close()
+    reader = csv.DictReader(io.StringIO(upload.read().decode("utf-8-sig")), strict=True)
+    if not reader.fieldnames or not set(ATTENDANCE_IMPORT_HEADERS).issubset(reader.fieldnames):
+        raise ValueError("Invalid CSV headers")
+    return list(islice(reader, 2001))
+
+
 class ImportAttendanceRow(serializers.Serializer):
     employee_code = serializers.CharField(max_length=255)
     attendance_date = serializers.DateField()
@@ -128,13 +163,13 @@ class StaffAttendanceImport(PortalView):
         admin = require_admin(request)
         upload = request.FILES.get("file")
         if upload is None or upload.size > 2 * 1024 * 1024:
-            raise serializers.ValidationError({"msg": "Choose a CSV file of at most 2 MB."})
+            raise serializers.ValidationError({"msg": "Choose a CSV or Excel file of at most 2 MB."})
         try:
-            rows = list(csv.DictReader(io.StringIO(upload.read().decode("utf-8-sig")), strict=True))
-        except (UnicodeDecodeError, csv.Error):
-            raise serializers.ValidationError({"msg": "Use a UTF-8 CSV file with a header row."})
+            rows = attendance_import_rows(upload)
+        except (ValueError, csv.Error, BadZipFile, InvalidFileException):
+            raise serializers.ValidationError({"msg": "Use the sample Excel or a UTF-8 CSV with the expected headers."})
         if not 1 <= len(rows) <= 2000:
-            raise serializers.ValidationError({"msg": "The CSV must contain 1 to 2,000 attendance rows."})
+            raise serializers.ValidationError({"msg": "The upload must contain 1 to 2,000 attendance rows."})
 
         parsed = []
         for line, row in enumerate(rows, start=2):
@@ -143,7 +178,7 @@ class StaffAttendanceImport(PortalView):
                 "check_out_location": {key: row.get("check_out_" + key) for key in ("latitude", "longitude")},
             })
             if not item.is_valid():
-                return Response({"n": 0, "msg": f"Invalid attendance on CSV row {line}.", "errors": item.errors}, status=400)
+                return Response({"n": 0, "msg": f"Invalid attendance on row {line}.", "errors": item.errors}, status=400)
             parsed.append((line, item.validated_data))
 
         by_code = {}
@@ -218,54 +253,60 @@ class StaffPayroll(PortalView):
         if not request.query_params.get("faculty_id"):
             return Response({"n": 1, "data": {"leave_types": leave_types}})
         admin, faculty, month = self.faculty_month(request, request.query_params)
-        month_days = calendar.monthrange(month.year, month.month)[1]
-        end = min(month.replace(day=month_days), staff_today() - timedelta(days=1))
-        rate = FacultySalaryRate.objects.filter(
-            faculty_id=faculty.id, og_code=admin.og_code, effective_month__lte=month, isActive=True,
-        ).order_by("-effective_month").first()
-        holidays = set(AttendanceHoliday.objects.filter(
-            attendance_org(admin.og_code), isActive=True, holiday_date__range=(month, end),
-        ).values_list("holiday_date", flat=True))
-        punches = {row.attendance_date: row for row in FacultyAttendance.objects.filter(
-            attendance_org(admin.og_code), faculty_id=str(faculty.id), isActive=True, attendance_date__range=(month, end),
-        )}
-        leaves = list(LeaveApplication.objects.filter(
-            applicant_id=str(faculty.id), isActive=True, og_code=admin.og_code, status__iexact="APPROVED",
-            start_date__lte=end, end_date__gte=month,
-        ).order_by("id"))
-        paid_by_type = {}
-        for row in leave_types:
-            paid_by_type[str(row["id"])] = paid_by_type[row["leave_type_name"].casefold()] = row["is_paid"]
-        rows = []
-        unconfigured = set()
-        day = month
-        while day <= end:
-            punch = punches.get(day)
-            days_paid = Decimal(0)
-            if day in holidays or day.weekday() >= 5:
-                status, days_paid = ("Holiday" if day in holidays else "Weekly off"), Decimal(1)
-            elif leave := next((row for row in leaves if row.start_date <= day <= row.end_date), None):
-                paid = paid_by_type.get(leave.leave_type.casefold())
-                is_half_day = "half" in leave.day_type.casefold()
-                work_credit = Decimal("0.5") if is_half_day and punch and punch.check_in and punch.check_out else Decimal(0)
-                if paid is None:
-                    unconfigured.add(leave.leave_type)
-                    status = "Leave pay setting required"
-                elif paid:
-                    status, days_paid = "Paid leave", work_credit + (Decimal("0.5") if is_half_day else Decimal(1))
-                else:
-                    status, days_paid = "Unpaid leave", work_credit
-            elif punch and punch.check_in and punch.check_out:
-                status, days_paid = "Present", Decimal(1)
-            else:
-                status = "Missing check-out" if punch and punch.check_in else "Absent"
-            rows.append({"date": day, "status": status, "paid_days": days_paid})
-            day += timedelta(days=1)
-        paid_days = sum((row["paid_days"] for row in rows), Decimal(0))
-        amount = None if rate is None or unconfigured else (rate.monthly_amount * paid_days / month_days).quantize(Decimal("0.01"))
-        return Response({"n": 1, "data": {
-            "faculty_name": person_name(faculty), "month_days": month_days, "rows": rows, "paid_days": paid_days,
-            "monthly_amount": rate.monthly_amount if rate else None, "calculated_amount": amount,
-            "missing_leave_types": sorted(unconfigured), "leave_types": leave_types,
-        }})
+        return Response({"n": 1, "data": payroll_summary(faculty, month, leave_types)})
 
+
+def payroll_summary(faculty, month, leave_types=None):
+    if leave_types is None:
+        leave_types = list(LeaveType.objects.filter(isActive=True, og_code=faculty.og_code)
+                           .order_by("leave_type_name").values("id", "leave_type_name", "is_paid"))
+    month_days = calendar.monthrange(month.year, month.month)[1]
+    end = min(month.replace(day=month_days), staff_today() - timedelta(days=1))
+    rate = FacultySalaryRate.objects.filter(
+        faculty_id=faculty.id, og_code=faculty.og_code, effective_month__lte=month, isActive=True,
+    ).order_by("-effective_month").first()
+    holidays = set(AttendanceHoliday.objects.filter(
+        attendance_org(faculty.og_code), isActive=True, holiday_date__range=(month, end),
+    ).values_list("holiday_date", flat=True))
+    punches = {row.attendance_date: row for row in FacultyAttendance.objects.filter(
+        attendance_org(faculty.og_code), faculty_id=str(faculty.id), isActive=True, attendance_date__range=(month, end),
+    )}
+    leaves = list(LeaveApplication.objects.filter(
+        applicant_id=str(faculty.id), isActive=True, og_code=faculty.og_code, status__iexact="APPROVED",
+        start_date__lte=end, end_date__gte=month,
+    ).order_by("id"))
+    paid_by_type = {}
+    for row in leave_types:
+        paid_by_type[str(row["id"])] = paid_by_type[row["leave_type_name"].casefold()] = row["is_paid"]
+    rows = []
+    unconfigured = set()
+    day = month
+    while day <= end:
+        punch = punches.get(day)
+        days_paid = Decimal(0)
+        if day in holidays or day.weekday() >= 5:
+            status, days_paid = ("Holiday" if day in holidays else "Weekly off"), Decimal(1)
+        elif leave := next((row for row in leaves if row.start_date <= day <= row.end_date), None):
+            paid = paid_by_type.get(leave.leave_type.casefold())
+            is_half_day = "half" in leave.day_type.casefold()
+            work_credit = Decimal("0.5") if is_half_day and punch and punch.check_in and punch.check_out else Decimal(0)
+            if paid is None:
+                unconfigured.add(leave.leave_type)
+                status = "Leave pay setting required"
+            elif paid:
+                status, days_paid = "Paid leave", work_credit + (Decimal("0.5") if is_half_day else Decimal(1))
+            else:
+                status, days_paid = "Unpaid leave", work_credit
+        elif punch and punch.check_in and punch.check_out:
+            status, days_paid = "Present", Decimal(1)
+        else:
+            status = "Missing check-out" if punch and punch.check_in else "Absent"
+        rows.append({"date": day, "status": status, "paid_days": days_paid})
+        day += timedelta(days=1)
+    paid_days = sum((row["paid_days"] for row in rows), Decimal(0))
+    amount = None if rate is None or unconfigured else (rate.monthly_amount * paid_days / month_days).quantize(Decimal("0.01"))
+    return {
+        "faculty_name": person_name(faculty), "month_days": month_days, "rows": rows, "paid_days": paid_days,
+        "monthly_amount": rate.monthly_amount if rate else None, "calculated_amount": amount,
+        "missing_leave_types": sorted(unconfigured), "leave_types": leave_types,
+    }

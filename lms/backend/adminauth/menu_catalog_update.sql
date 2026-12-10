@@ -99,6 +99,8 @@ WITH desired(name, path, parent_id, sort_order, icon) AS (
         ('Course Management', '/LMS/course-management', 2, 31, 'bi-collection'),
         ('Holiday Master', '/admin/holidays', 15, 32, 'bi-calendar-plus'),
         ('Leave Application', '/My-Links/leave-application', 12, 33, 'bi-calendar2-check'),
+        ('Leave Management', '/admin/leave-management', 12, 39, 'bi-calendar2-check'),
+        ('Reports and Salary Slips', '/LMS/reports', 2, 40, 'bi-file-earmark-bar-graph'),
         ('E-Resources', '/e-resources', 12, 34, 'bi-book'),
         ('My Staff Attendance', '/My-Links/staff-attendance', 12, 35, 'bi-clock'),
         ('Practical Batches', '/admin/practical-batches', 2, 36, 'bi-people'),

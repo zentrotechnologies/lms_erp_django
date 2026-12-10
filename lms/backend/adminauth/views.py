@@ -3,7 +3,7 @@ from rest_framework.response import Response
 from rest_framework.generics import GenericAPIView
 from .models import *
 from .portal import ADMIN_ROLES, is_portal_admin, is_teaching_staff, person_name
-from attendance.models import FacultySalaryRate
+from attendance.models import FacultySalaryRate, LeaveDesignationChange
 from attendance.staff_workspace import monthly_salary_field, save_salary_rate, staff_today
 from .navigation import available_designations, can_manage_menu_permissions, granted_menu_items
 from rest_framework.exceptions import ParseError
@@ -1427,14 +1427,22 @@ class UpdateFaculty(GenericAPIView):
                     designation_obj=Designation.objects.filter(id=data['designation'],og_code=str(request.user.og_code),is_active=True).first()
                     if designation_obj is not None:
                         if str(designation_obj.role_code).upper()=='HOD':
-                            data["faculty_sub_role"]='HOD'
+                            data["faculty_sub_role"] = "HOD"
+                        elif facultyobj.faculty_sub_role == "HOD" and designation_obj.id != facultyobj.designation:
+                            data["faculty_sub_role"] = None
 
 
 
                 serializer = UserAdminSerializer(facultyobj,data=data,partial=True)
                 if serializer.is_valid():
                     with transaction.atomic():
+                        previous_designation = UserAdmin.objects.select_for_update().get(pk=facultyobj.pk).designation
                         employee = serializer.save()
+                        if employee.designation != previous_designation:
+                            LeaveDesignationChange.objects.create(
+                                employee_id=employee.pk, previous_designation_id=previous_designation,
+                                effective_date=staff_today(), og_code=employee.og_code, createdBy=str(request.user.id),
+                            )
                         if salary is not None:
                             save_salary_rate(employee, staff_today().replace(day=1), salary, request.user)
                     response_={

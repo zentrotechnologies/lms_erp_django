@@ -8,6 +8,7 @@ from adminauth.portal import PortalView, is_teaching_staff
 from course.models import Course, Subject
 from master.models import ClassGroup, Semester
 
+from attendance.models import LeaveAdjacentLecture
 from .models import LectureEntry, TimetableSlot, TimetableTemplate
 
 
@@ -28,8 +29,12 @@ class MyTimetable(PortalView):
             Q(effective_to__isnull=True) | Q(effective_to__gte=dates[0]),
             isActive=True, og_code=org,
         ).in_bulk()
+        covers = dict(((slot, day), substitute) for slot, day, substitute in LeaveAdjacentLecture.objects.filter(
+            og_code=org, lecture_date__range=(dates[0], dates[-1]), status="RESCHEDULED", isActive=True,
+        ).values_list("slot_id", "lecture_date", "adjacent_faculty_id"))
+        covered_ids = {slot for (slot, _), substitute in covers.items() if substitute == faculty}
         slots = list(TimetableSlot.objects.filter(
-            timetable_template_id__in=templates, faculty_id=faculty,
+            Q(faculty_id=faculty) | Q(pk__in=covered_ids), timetable_template_id__in=templates,
             og_code=org, isActive=True, day_of_week__lte=6,
         ).exclude(subject_id__in=["", None]).order_by("day_of_week", "start_time", "period_number", "id"))
         subjects = {str(key): value for key, value in Subject.objects.filter(
@@ -53,6 +58,8 @@ class MyTimetable(PortalView):
         for slot in slots:
             template = templates[slot.timetable_template_id]
             day = dates[slot.day_of_week]
+            if covers.get((slot.id, day), str(slot.faculty_id)) != faculty:
+                continue
             if ((template.effective_from and day < template.effective_from)
                     or (template.effective_to and day > template.effective_to)
                     or slot.subject_id not in subjects):

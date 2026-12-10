@@ -1,3 +1,4 @@
+from schedule.leave_cover import covers_for_day
 from django.shortcuts import render
 import json
 from rest_framework.response import Response
@@ -1857,7 +1858,23 @@ class GetFacultySubjectsByAcademicYearCourseClassSemester(GenericAPIView):
         ).values_list('subject_id', flat=True))
         print("faculty_subject_ids",faculty_subject_ids)
 
-        subjects_objs=Subject.objects.filter(id__in=faculty_subject_ids,isActive=True)
+        if selected_date := request_data.get("date"):
+            try:
+                selected_date = date.fromisoformat(selected_date)
+            except (ValueError, TypeError):
+                selected_date = None
+            if selected_date:
+                templates = TimetableTemplate.objects.filter(
+                    academic_year_id=academic_year_id, course_id=course_id, class_group_id=class_id,
+                    semester_id=semester_id, og_code=request.user.og_code, isActive=True,
+                )
+                staff_covers = covers_for_day(request.user.og_code, selected_date).filter(adjacent_faculty_id=str(request.user.id))
+                covered = TimetableSlot.objects.filter(
+                    pk__in=staff_covers.values("slot_id"), timetable_template_id__in=templates.values("id"),
+                    og_code=request.user.og_code, isActive=True,
+                ).values_list("subject_id", flat=True)
+                faculty_subject_ids += [int(subject) for subject in covered if str(subject).isdigit()]
+        subjects_objs=Subject.objects.filter(id__in=faculty_subject_ids,isActive=True,og_code=request.user.og_code)
         serializer=SubjectSerializer(subjects_objs,many=True)
 
         response_={
@@ -3040,9 +3057,20 @@ class AllocateSubjectsToFaculty(FacultyAllocationView):
             if faculty is None:
                 return self.result(request, False, "Faculty member not found")
 
+            faculty_allocations = FacultyCourseAllocation.objects.filter(**scope, isActive=True)
+            semesters = [semester_id] if semester_id else list(CourseSubjects.objects.filter(
+                course_id=scope["course_id"], og_code=scope["og_code"], isActive=True,
+                semester_no__isnull=False,
+            ).order_by().values_list("semester_no", flat=True).distinct())
+            previous = {semester: self.assigned_subjects(faculty_allocations, scope, semester) for semester in semesters}
+
             allocations = FacultyCourseAllocation.objects.filter(**scope, class_id__isnull=True)
             if class_id is not None:
-                return self.save_class_allocation(request, scope, semester_id, class_id, subject_ids)
+                response = self.save_class_allocation(request, scope, semester_id, class_id, subject_ids)
+                if self.exceeds_limit(faculty_allocations, scope, previous):
+                    transaction.set_rollback(True)
+                    return self.limit_response(request)
+                return response
             if semester_id is None:
                 allocations.filter(isActive=True).update(isActive=False)
             else:
@@ -3077,8 +3105,27 @@ class AllocateSubjectsToFaculty(FacultyAllocationView):
                     **scope, semester_id=semester_id, subject_id=subject_id, class_id=None, defaults={"isActive": True},
                 )
 
+            if (not semesters and len(set(subject_ids)) > 2) or self.exceeds_limit(faculty_allocations, scope, previous):
+                transaction.set_rollback(True)
+                return self.limit_response(request)
+
         return self.result(request, True, "Subject allocations saved successfully")
 
+    def assigned_subjects(self, allocations, scope, semester):
+        return set(allocations.filter(
+            Q(semester_id=semester) | Q(semester_id__isnull=True),
+            subject_id__in=self.semester_subjects(scope, semester),
+        ).values_list("subject_id", flat=True))
+
+    def exceeds_limit(self, allocations, scope, previous):
+        for semester, before in previous.items():
+            after = self.assigned_subjects(allocations, scope, semester)
+            if len(after) > 2 and after - before:
+                return True
+        return False
+
+    def limit_response(self, request):
+        return self.result(request, False, "A faculty member can have at most two subjects per course, semester, and academic year across all classes")
 
     def save_class_allocation(self, request, scope, semester_id, class_id, subject_ids):
         valid_ids = set(self.semester_subjects(scope, semester_id, class_id))
@@ -3230,8 +3277,20 @@ class GetLessonPlanUnitsForTheDay(GenericAPIView):
 
 
         og_code = str(request.user.og_code)
+        owner = str(request.user.id)
+        slot_id = request_data.get("timetable_slot_id")
+        if str(slot_id).isdigit():
+            try:
+                lecture_day = datetime.strptime(str(date), "%Y-%m-%d").date()
+            except ValueError:
+                return Response({"n": 0, "msg": "Select a valid lecture date.", "data": []})
+            covered = covers_for_day(og_code, lecture_day).filter(
+                slot_id=slot_id, adjacent_faculty_id=owner,
+            ).first()
+            if covered:
+                owner = covered.primary_faculty_id
         lesson_plan_obj = LessonPlan.objects.filter(
-            prepared_by=str(request.user.id), academic_year_id=academic_year_id, course_id=course_id,
+            prepared_by=owner, academic_year_id=academic_year_id, course_id=course_id,
             class_id=class_id, semester_id=semester_id, subject_id=subject_id, isActive=True, og_code=og_code,
         )
         if not lesson_plan_obj.exists():
