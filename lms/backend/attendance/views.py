@@ -525,8 +525,8 @@ class LeaveDetails(GenericAPIView):
         if error_response:
             return error_response
 
-        leave_id = request_data.get('id')
-        if leave_id in (None, ""):
+        leave_id = positive_record_id(request_data.get('id'))
+        if leave_id is None:
             return _error_response(request, 'id is required.')
 
         applicant = _requesting_admin(request)
@@ -598,9 +598,10 @@ class UpdateLeave(GenericAPIView):
 
 
 def _editable_leave(request, actor, value):
-    if actor is None or not str(value).isdigit():
+    leave_id = positive_record_id(value)
+    if actor is None or leave_id is None:
         return None
-    leave = LeaveApplication.objects.select_for_update().filter(pk=value, og_code=request.user.og_code, isActive=True).first()
+    leave = LeaveApplication.objects.select_for_update().filter(pk=leave_id, og_code=request.user.og_code, isActive=True).first()
     if leave and _may_view_leave(actor, leave) and (str(actor.id) == leave.applicant_id or _is_admin_user(actor)) and not _leave_locked(leave):
         return leave
     return None
@@ -638,10 +639,11 @@ class ReviewLeave(GenericAPIView):
         level = str(data.get("level") or "").upper()
         level = "ADMIN" if level == "HR" else level
         decision = str(data.get("status") or "").upper()
-        if not str(data.get("id")).isdigit() or level not in ("HOD", "ADMIN") or decision not in ("APPROVED", "REJECTED"):
+        record_id = positive_record_id(data.get("id"))
+        if record_id is None or level not in ("HOD", "ADMIN") or decision not in ("APPROVED", "REJECTED"):
             return _error_response(request, "Select a leave application, review stage, and decision.")
         leave = LeaveApplication.objects.select_for_update().filter(
-            pk=data["id"], og_code=request.user.og_code, isActive=True, status="PENDING",
+            pk=record_id, og_code=request.user.og_code, isActive=True, status="PENDING",
         ).first()
         if reviewer is None or leave is None or str(reviewer.id) == leave.applicant_id:
             return _error_response(request, "This leave is unavailable for review.")
@@ -724,10 +726,11 @@ class LeaveCoverRequests(GenericAPIView):
         if error:
             return error
         decision = str(data.get("status") or "").upper()
-        if not str(data.get("id")).isdigit() or decision not in ("ACCEPTED", "DECLINED"):
+        record_id = positive_record_id(data.get("id"))
+        if record_id is None or decision not in ("ACCEPTED", "DECLINED"):
             return _error_response(request, "Choose a coverage request and a decision.")
         scope = {"og_code": request.user.og_code, "adjacent_faculty_id": str(request.user.id), "isActive": True}
-        row = LeaveAdjacentLecture.objects.filter(pk=data["id"], **scope).first()
+        row = LeaveAdjacentLecture.objects.filter(pk=record_id, **scope).first()
         if row is None or not str(row.leave_application_id).isdigit():
             return _error_response(request, "Coverage request not found.")
         leave = LeaveApplication.objects.select_for_update().filter(
@@ -1710,8 +1713,8 @@ class UpdateLeaveType(GenericAPIView):
         if err:
             return err
 
-        type_id = request_data.get('id')
-        if type_id in (None, ""):
+        type_id = positive_record_id(request_data.get('id'))
+        if type_id is None:
             return _error_response(request, 'id is required.')
         type_obj = LeaveType.objects.filter(id=type_id, isActive=True, og_code=request.user.og_code).first()
         if type_obj is None:
@@ -1761,8 +1764,8 @@ class DeleteLeaveType(GenericAPIView):
         if err:
             return err
 
-        type_id = request_data.get('id')
-        if type_id in (None, ""):
+        type_id = positive_record_id(request_data.get('id'))
+        if type_id is None:
             return _error_response(request, 'id is required.')
         type_obj = LeaveType.objects.filter(id=type_id, isActive=True, og_code=request.user.og_code).first()
         if type_obj is None:
@@ -1788,14 +1791,14 @@ class AddLeaveAllotment(GenericAPIView):
         if err:
             return err
 
-        leave_type_id = request_data.get('leave_type_id')
-        designation_id = request_data.get('designation_id')
-        academic_year_id = request_data.get('academic_year_id')
-        if leave_type_id in (None, ""):
+        leave_type_id = positive_record_id(request_data.get('leave_type_id'))
+        designation_id = positive_record_id(request_data.get('designation_id'))
+        academic_year_id = positive_record_id(request_data.get('academic_year_id'))
+        if leave_type_id is None:
             return _error_response(request, 'leave_type_id is required.')
-        if designation_id in (None, ""):
+        if designation_id is None:
             return _error_response(request, 'designation_id is required.')
-        if academic_year_id in (None, ""):
+        if academic_year_id is None:
             return _error_response(request, 'academic_year_id is required.')
 
         if not LeaveType.objects.filter(id=leave_type_id, isActive=True, og_code=request.user.og_code).exists():
@@ -1890,8 +1893,8 @@ class UpdateLeaveAllotment(GenericAPIView):
         if err:
             return err
 
-        allot_id = request_data.get('id')
-        if allot_id in (None, ""):
+        allot_id = positive_record_id(request_data.get('id'))
+        if allot_id is None:
             return _error_response(request, 'id is required.')
         allot_obj = LeaveTypeAllotment.objects.filter(id=allot_id, isActive=True,og_code=str(request.user.og_code)).first()
         if allot_obj is None:
@@ -1900,9 +1903,12 @@ class UpdateLeaveAllotment(GenericAPIView):
         data = {}
         for field, checker in (('leave_type_id', LeaveType), ('designation_id', Designation), ('academic_year_id', AcademicYear)):
             if field in request_data and request_data.get(field) not in (None, ""):
-                if checker.objects.filter(id=request_data.get(field),og_code=str(request.user.og_code)).count() == 0:
+                record_id = positive_record_id(request_data.get(field))
+                if record_id is None or not checker.objects.filter(
+                    pk=record_id, og_code=request.user.og_code, isActive=True,
+                ).exists():
                     return _error_response(request, '%s not found.' % field)
-                data[field] = request_data.get(field)
+                data[field] = record_id
         for field in ('allowed', 'opening_balance', 'carry_forward_cap'):
             if field in request_data and request_data.get(field) not in (None, ""):
                 try:
@@ -1947,8 +1953,8 @@ class DeleteLeaveAllotment(GenericAPIView):
         if err:
             return err
 
-        allot_id = request_data.get('id')
-        if allot_id in (None, ""):
+        allot_id = positive_record_id(request_data.get('id'))
+        if allot_id is None:
             return _error_response(request, 'id is required.')
         allot_obj = LeaveTypeAllotment.objects.filter(id=allot_id, isActive=True,og_code=str(request.user.og_code)).first()
         if allot_obj is None:

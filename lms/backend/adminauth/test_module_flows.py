@@ -261,6 +261,37 @@ class ModuleFlowTests(TestCase):
         self.student.refresh_from_db()
         self.assertTrue(self.student.check_password(form["new_password"]))
 
+    def test_priority_modules_validate_payload_and_record_ids(self):
+        endpoint = "/api/attendance/leave-list"
+        response = self.client.post(endpoint, ["PENDING"], format="json")
+        self.assertEqual(response.status_code, 400, response.data)
+        cases = (
+            ("attendance", "leave-details", "id"),
+            ("attendance", "update-leave-type", "id"),
+            ("attendance", "delete-leave-type", "id"),
+            ("attendance", "add-leave-allotment", "leave_type_id"),
+            ("attendance", "update-leave-allotment", "id"),
+            ("attendance", "delete-leave-allotment", "id"),
+            ("course", "get-lesson-plan-details", "lesson_plan_id"),
+            ("course", "delete-lesson-plan", "lesson_plan_id"),
+            ("master", "delete-academicyear", "id"),
+            ("master", "delete-classgroup", "id"),
+            ("master", "delete-department", "id"),
+        )
+        for module, endpoint, field in cases:
+            for invalid in ("invalid", True, "9223372036854775808"):
+                with self.subTest(endpoint=endpoint, invalid=invalid):
+                    payload = {"designation_id": 1, "academic_year_id": 1, field: invalid}
+                    self.assertEqual(self.post(module, endpoint, payload)["n"], 0)
+
+    def test_student_attendance_uses_the_campus_date_near_midnight(self):
+        student = self.as_user(self.student)
+        india_midnight = datetime(2026, 12, 11, 19, 0, tzinfo=utc_timezone.utc)
+        with patch("django.utils.timezone.now", return_value=india_midnight):
+            report = self.get("attendance", "student-attendance?from_date=2026-12-12&to_date=2026-12-12", client=student)
+            self.assertEqual(report["data"]["to_date"], "2026-12-12")
+            self.get("attendance", "student-attendance?from_date=2026-12-13&to_date=2026-12-13", client=student, status=400)
+
     def test_timetable_to_attendance_and_published_material(self):
         teacher = self.as_user(self.teacher)
         student = self.as_user(self.student)
@@ -309,14 +340,14 @@ class ModuleFlowTests(TestCase):
         self.assertEqual(invalid["n"], 0)
         self.assertTrue(CandidateAttendance.objects.get(candidate_id=self.student.id).absent)
         report_url = "student-attendance?from_date=2026-12-10&to_date=2026-12-10"
-        with patch("attendance.student_workspace.timezone.localdate", return_value=date(2026, 12, 10)):
+        with patch("attendance.student_workspace.staff_today", return_value=date(2026, 12, 10)):
             self.assertEqual(self.get("attendance", report_url, client=student)["data"]["marked"], 0)
         self.get("attendance", report_url, client=teacher, status=403)
         marked = self.post("attendance", "mark-candidate-attendance", {
             **attendance, "candidate_ids": [str(self.student.id), str(self.student.id)],
         }, client=teacher)
         self.assertEqual(len(marked["data"]), 1)
-        with patch("attendance.student_workspace.timezone.localdate", return_value=date(2026, 12, 10)):
+        with patch("attendance.student_workspace.staff_today", return_value=date(2026, 12, 10)):
             report = self.get("attendance", report_url, client=student)["data"]
         self.assertEqual((report["marked"], report["present"], report["percentage"]), (1, 1, 100))
         self.assertEqual(report["subjects"][0]["code"], self.subject.subject_code)
@@ -669,6 +700,36 @@ class ModuleFlowTests(TestCase):
         self.assertIn("at most two", attempted["msg"])
         self.assertSetEqual(set(FacultyCourseAllocation.objects.filter(isActive=True).values_list("subject_id", flat=True)),
                             {self.subject.id, second.id})
+
+    def test_leave_type_and_designation_allowance_crud(self):
+        designation = Designation.objects.create(og_code="TEST", role_name="Lecturer", role_code="LECT")
+        teacher = self.as_user(self.teacher)
+        type_payload = {"leave_type_name": "Test sick leave", "is_paid": True}
+        created = self.post("attendance", "add-leave-type", type_payload)
+        self.assertEqual(created["n"], 1, created)
+        type_id = created["data"]["id"]
+        self.assertEqual(self.post("attendance", "add-leave-type", type_payload)["n"], 0)
+        self.assertEqual(self.post("attendance", "update-leave-type", {"id": type_id, "description": "Medical leave"})["n"], 1)
+        types = self.get("attendance", "leave-type-list", client=teacher)["data"]
+        self.assertEqual(next(row for row in types if row["id"] == type_id)["description"], "Medical leave")
+
+        policy = {
+            "leave_type_id": type_id, "designation_id": designation.id, "academic_year_id": self.year.id,
+            "allowed": 5, "carry_forward_cap": 2,
+        }
+        self.assertEqual(self.post("attendance", "add-leave-allotment", {**policy, "allowed": -1})["n"], 0)
+        added = self.post("attendance", "add-leave-allotment", policy)
+        self.assertEqual(added["n"], 1, added)
+        policy_id = added["data"]["id"]
+        self.assertEqual(self.post("attendance", "add-leave-allotment", policy)["n"], 0)
+        self.assertEqual(self.post("attendance", "update-leave-allotment", {"id": policy_id, "allowed": 6})["n"], 1)
+        listed = self.get("attendance", "leave-allotment-list")["data"]
+        self.assertEqual(Decimal(str(next(row for row in listed if row["id"] == policy_id)["allowed"])), Decimal("6"))
+        self.assertEqual(self.post("attendance", "delete-leave-allotment", {"id": policy_id}, client=teacher)["n"], 0)
+        self.assertEqual(self.post("attendance", "delete-leave-allotment", {"id": policy_id})["n"], 1)
+        self.assertEqual(self.get("attendance", "leave-allotment-list")["data"], [])
+        self.assertEqual(self.post("attendance", "delete-leave-type", {"id": type_id})["n"], 1)
+        self.assertEqual(self.get("attendance", "leave-type-list", client=teacher)["data"], [])
 
     def test_leave_cover_acceptance_then_single_review_and_lock(self):
         designation = Designation.objects.create(role_code="LECTURER", role_name="Lecturer", og_code="TEST")

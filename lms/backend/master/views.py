@@ -1277,8 +1277,8 @@ class DeleteDepartment(GenericAPIView):
         if error_response:
             return error_response
         
-        id = request_data.get('id')
-        if id is not None and id !="":
+        id = positive_record_id(request_data.get('id'))
+        if id is not None:
             dep_obj=Department.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if dep_obj is not None:
                 if blocked := dependency_response(request, dep_obj):
@@ -6640,9 +6640,9 @@ class DeleteAcademicYear(GenericAPIView):
         if error_response:
             return error_response
 
-        academic_year_id = request_data.get('id')
+        academic_year_id = positive_record_id(request_data.get('id'))
 
-        if (academic_year_id is None or academic_year_id == ""):
+        if academic_year_id is None:
             response_ = {
                 "n": 0,
                 "msg": "Academic year id is required.",
@@ -8195,9 +8195,9 @@ class DeleteClassGroup(GenericAPIView):
         if error_response:
             return error_response
 
-        class_group_id = request_data.get('id')
+        class_group_id = positive_record_id(request_data.get('id'))
 
-        if (            class_group_id is None            or class_group_id == ""):
+        if class_group_id is None:
             response_ = {                "n": 0,
                 "msg": "Class group id is required.",
                 "data": {}

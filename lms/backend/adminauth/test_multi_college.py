@@ -71,6 +71,22 @@ class MultiCollegeTests(TestCase):
         self.assertEqual(local.status_code, 200, local.data)
         self.assertEqual(local.data["data"]["faculty_count"], 1)
 
+    def test_org_admin_own_punch_survives_switching_college_workspace(self):
+        path = "/api/attendance/staff-punch"
+        home = self.client_for(self.org, self.home)
+        host = self.client_for(self.org, self.host)
+        combined = self.client_for(self.org)
+        coords = {"latitude": 18.6, "longitude": 73.8}
+        first = home.post(path, {"action": "check_in", "location": coords}, format="json")
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(host.get(path).data["today_record"]["check_in"], first.data["data"]["check_in"])
+        self.assertEqual(combined.get(path).data["today_record"]["check_in"], first.data["data"]["check_in"])
+        duplicate = host.post(path, {"action": "check_in", "location": coords}, format="json")
+        self.assertEqual(duplicate.status_code, 400, duplicate.data)
+        finished = combined.post(path, {"action": "check_out", "location": coords}, format="json")
+        self.assertEqual(finished.status_code, 200, finished.data)
+        self.assertIsNotNone(home.get(path).data["today_record"]["check_out"])
+
     def test_department_creation_uses_selected_college(self):
         route = "/api/master/add-department"
         request = {"department_name": "Computer Science", "department_code": "CS"}

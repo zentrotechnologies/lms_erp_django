@@ -42,7 +42,27 @@ def handle_request_body(request):
     except json.JSONDecodeError:
         return None, Response({"status": "failed", "msg": "Invalid JSON format"}, status=400)
 
+    if not isinstance(request_data, dict):
+        return None, Response({"status": "failed", "msg": "Expected a JSON object."}, status=400)
+
     return request_data, None
+
+
+def positive_record_id(value):
+    """Return a database-safe positive integer from a JSON or form field."""
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str):
+        digits = value.strip()
+        if not digits or not digits.isascii() or not digits.isdecimal():
+            return None
+        digits = digits.lstrip("0")
+        if not digits or len(digits) > 19:
+            return None
+        number = int(digits)
+    else:
+        return None
+    return number if 0 < number <= 2**63 - 1 else None
 
 
 def convert_decimals_to_float(data):

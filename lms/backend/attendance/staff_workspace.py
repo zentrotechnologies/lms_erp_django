@@ -1,6 +1,7 @@
 import calendar
 import csv
 import io
+from contextlib import nullcontext
 from itertools import islice
 from zipfile import BadZipFile
 
@@ -20,6 +21,7 @@ from rest_framework.response import Response
 
 from adminauth.models import UserAdmin
 from adminauth.portal import PortalView, is_portal_admin, person_name
+from helpers.college_scope import use_scope
 
 from .leave_payments import UNPAID_LEAVE, leave_type_on
 from .models import AttendanceHoliday, FacultyAttendance, FacultySalaryRate, LeaveApplication, LeaveType
@@ -64,7 +66,11 @@ class StaffPunch(PortalView):
             employee = UserAdmin.objects.filter(pk=employee_id, og_code=user.og_code, isActive=True).first()
             if employee is None:
                 raise serializers.ValidationError({"msg": "Staff member not found."})
-        rows = FacultyAttendance.objects.filter(
+        records = (
+            FacultyAttendance._base_manager if user.role == 2 and employee.pk == user.pk
+            else FacultyAttendance.objects
+        )
+        rows = records.filter(
             attendance_org(user.og_code), faculty_id=str(employee.id), isActive=True,
         ).order_by("-attendance_date", "-id")
         today = staff_today()
@@ -92,9 +98,14 @@ class StaffPunch(PortalView):
         action = serializers.ChoiceField(("check_in", "check_out")).run_validation(request.data.get("action"))
         location = Coordinates(data=request.data.get("location"))
         location.is_valid(raise_exception=True)
+        # The organization admin's own punch remains the same when they switch college workspaces.
+        with use_scope(None) if user.role == 2 else nullcontext():
+            return self.record_punch(user, action, location.validated_data)
+
+    def record_punch(self, user, action, location):
         now = timezone.now()
         today = staff_today(now)
-        UserAdmin.objects.select_for_update().get(pk=user.pk)
+        UserAdmin.objects.select_for_update().get(pk=user.pk, og_code=user.og_code)
         rows = FacultyAttendance.objects.filter(
             attendance_org(user.og_code), faculty_id=str(user.id), attendance_date=today,
         )
@@ -108,7 +119,7 @@ class StaffPunch(PortalView):
         if action == "check_out" and (not record.check_in or now <= record.check_in):
             raise serializers.ValidationError({"msg": "Check out must follow check in."})
         setattr(record, action, now)
-        setattr(record, action + "_location", location_values(location.validated_data))
+        setattr(record, action + "_location", location_values(location))
         if record.check_out:
             record.total_hours = Decimal(str((record.check_out - record.check_in).total_seconds() / 3600)).quantize(Decimal("0.01"))
         record.og_code = user.og_code

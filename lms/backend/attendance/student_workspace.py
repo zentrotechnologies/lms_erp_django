@@ -1,7 +1,6 @@
 from datetime import timedelta
 
 from django.db.models import Count, Q
-from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
@@ -11,6 +10,7 @@ from candidate.models import Candidate
 from course.models import Subject
 
 from .models import CandidateAttendance
+from .staff_workspace import staff_today
 
 
 def marked_student_attendance(student):
@@ -25,7 +25,7 @@ class StudentAttendancePeriod(serializers.Serializer):
     to_date = serializers.DateField(required=False)
 
     def validate(self, values):
-        today = timezone.localdate()
+        today = staff_today()
         end = values.get("to_date", today)
         start = values.get("from_date", end.replace(day=1))
         if start > end or end > today or end - start > timedelta(days=365):

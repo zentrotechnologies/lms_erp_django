@@ -2716,8 +2716,8 @@ class GetLessonPlanDetails(GenericAPIView):
         if error_response:
             return error_response
 
-        lesson_plan_id = request_data.get("lesson_plan_id") or request_data.get("id")
-        if lesson_plan_id in (None, ""):
+        lesson_plan_id = positive_record_id(request_data.get("lesson_plan_id", request_data.get("id")))
+        if lesson_plan_id is None:
             return self._respond(encryped_header, {
                 "n": 0,
                 "msg": "lesson plan id not found",
@@ -2850,8 +2850,8 @@ class DeleteLessonPlan(GenericAPIView):
         if error_response:
             return error_response
 
-        lesson_plan_id = request_data.get("lesson_plan_id") or request_data.get("id")
-        if lesson_plan_id in (None, ""):
+        lesson_plan_id = positive_record_id(request_data.get("lesson_plan_id", request_data.get("id")))
+        if lesson_plan_id is None:
             return self._respond(encryped_header, {
                 "n": 0,
                 "msg": "lesson plan id not found",
