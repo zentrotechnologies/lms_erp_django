@@ -1,3 +1,4 @@
+from .student_workspace import StudentAttendanceReport
 from .staff_workspace import StaffPunch, StaffAttendanceImport, StaffPayroll
 from django.contrib import admin
 from django.urls import path,include
@@ -8,6 +9,7 @@ urlpatterns = [
 
     path('mark-candidate-attendance',v.MarkCandidateAttendance.as_view(),name='mark-candidate-attendance'),
 
+    path('student-attendance', StudentAttendanceReport.as_view()),
     path('staff-punch', StaffPunch.as_view()),
     path('staff-attendance-import', StaffAttendanceImport.as_view()),
     path('staff-payroll', StaffPayroll.as_view()),
@@ -25,6 +27,7 @@ urlpatterns = [
     path('leave-details',v.LeaveDetails.as_view(),name='leave-details'),
     path('update-leave',v.UpdateLeave.as_view(),name='update-leave'),
     path('delete-leave',v.DeleteLeave.as_view(),name='delete-leave'),
+    path('leave-cover-requests', v.LeaveCoverRequests.as_view()),
     path('review-leave',v.ReviewLeave.as_view(),name='review-leave'),
 
     path('leave-timetable',v.LeaveTimetable.as_view(),name='leave-timetable'),

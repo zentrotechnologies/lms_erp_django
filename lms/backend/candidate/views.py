@@ -2,6 +2,8 @@ from django.shortcuts import render
 from rest_framework.response import Response
 from rest_framework.generics import GenericAPIView
 from .models import *
+from .academic_roster import academic_roster_classes
+from .promotion import has_student_promotion
 from .serializers import *
 from exam.models import *
 from exam.serializers import *
@@ -11,12 +13,13 @@ from usermanagement.serializers import *
 from django.contrib.auth.hashers import make_password,check_password
 from .jwt import *
 from helpers.validations import *
-from rest_framework import permissions
+from rest_framework import permissions, serializers
 from adminauth.jwt import *
 from urllib.parse import unquote
 from django.core.files.storage import default_storage
 from django.db.models import Count, Q
 from django.db import transaction
+from helpers.college_scope import current_college
 from django.utils import timezone
 from uuid import UUID
 from random import randint
@@ -24,6 +27,7 @@ from django.template.loader import render_to_string, get_template
 from django.core.mail import EmailMessage
 from course.models import *
 from adminauth.common import convertcreationdate
+from adminauth.portal import is_portal_admin, password_error
 from adminauth.models import *
 from adminauth.serializers import *
 from attendance.models import *
@@ -2530,6 +2534,39 @@ def admission_capacity_error(scope, org, candidate=None):
     return None
 
 
+def admission_department(course, college_id, org):
+    from adminauth.models import CollegeCourses
+
+    if not current_college():
+        return course.department_id
+    mapped = CollegeCourses.objects.filter(
+        course_id=course.pk, college_id=college_id, og_code=org, isActive=True, department_id__isnull=False,
+    ).order_by("id").values_list("department_id", flat=True).first()
+    department_id = mapped or course.department_id
+    if department_id and Department.objects.filter(pk=department_id, og_code=org, isActive=True).exists():
+        return department_id
+    return None
+
+
+def admission_input_error(data):
+    if value := data.get("dob"):
+        try:
+            if date.fromisoformat(str(value)) > timezone.localdate():
+                return "Date of birth cannot be in the future."
+        except ValueError:
+            return "Enter a valid date of birth."
+    if value := data.get("aadhaar_number"):
+        digits = str(value)
+        if not digits.isascii() or not digits.isdecimal() or len(digits) != 12:
+            return "Enter a 12-digit Aadhaar number."
+    education = data.get("education_details")
+    if education is not None and (
+        not isinstance(education, list) or len(education) > 50 or any(not isinstance(row, dict) for row in education)
+    ):
+        return "Provide up to 50 education records in the expected format."
+    return None
+
+
 class AddAdmission(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
@@ -2542,6 +2579,9 @@ class AddAdmission(GenericAPIView):
         request_data, error_response = handle_request_body(request)
         if error_response:
             return error_response
+
+        if error := admission_input_error(request_data):
+            return self._respond(encryped_header, {"n": 0, "msg": error, "data": {}})
 
         first_name = request_data.get('first_name')
         email = request_data.get('email')
@@ -2582,11 +2622,9 @@ class AddAdmission(GenericAPIView):
             }
             return self._respond(encryped_header, response_)
 
-        email_object = Candidate.objects.filter(
-            isActive=True,
-            email=email
-        ).first()
-        if email_object is not None:
+        if Candidate._base_manager.filter(
+            Q(email__iexact=email) | Q(username__iexact=email), isActive=True,
+        ).exists():
             response_ = {
                 "n": 0,
                 'msg': 'Email already exists',
@@ -2594,11 +2632,7 @@ class AddAdmission(GenericAPIView):
             }
             return self._respond(encryped_header, response_)
 
-        number_object = Candidate.objects.filter(
-            isActive=True,
-            mobilenumber=mobilenumber
-        ).first()
-        if number_object is not None:
+        if Candidate._base_manager.filter(isActive=True, mobilenumber=mobilenumber).exists():
             response_ = {
                 "n": 0,
                 'msg': 'Mobile number already exists',
@@ -2671,11 +2705,14 @@ class AddAdmission(GenericAPIView):
 
 
 
+        if current_college():
+            data['college_id'] = current_college()
+
         data['department_id'] = _value('department_id')
         if _value('course_id') is not None and _value('course_id') !='':
             active_course=Course.objects.filter(id= _value('course_id'),isActive=True,og_code=str(request.user.og_code)).first()
             if active_course is not None:
-                data['course_id'] = active_course.department_id
+                data['department_id'] = admission_department(active_course, data['college_id'], request.user.og_code)
             else:
                 response_ = {
                     "n": 0,
@@ -2744,19 +2781,18 @@ class AddAdmission(GenericAPIView):
         data['createdBy'] = str(request.user.id)
         data['og_code']=str(request.user.og_code)
 
-        default_password = _value('password')
-        if (
-            default_password is None
-            or default_password == ""
-        ):
-            if (
-                mobilenumber is not None
-                and len(str(mobilenumber)) >= 6
-            ):
-                default_password = str(mobilenumber)[-6:]
-            else:
-                default_password = 'Student@123'
-        data['password'] = make_password(default_password)
+        password = _value('password')
+        if password is not None:
+            if not is_portal_admin(request.user):
+                return Response({"n": 0, "msg": "Admin access required to set the student password."}, status=403)
+            if not isinstance(password, str) or not 8 <= len(password) <= 128:
+                return self._respond(encryped_header, {"n": 0, "msg": "Enter a password between 8 and 128 characters."})
+            pending_student = Candidate(email=email, first_name=first_name, last_name=data['last_name'])
+            if error := password_error(password, pending_student):
+                return self._respond(encryped_header, {"n": 0, "msg": error})
+        else:
+            password = str(mobilenumber)[-6:] if len(str(mobilenumber)) >= 6 else 'Student@123'
+        data['password'] = make_password(password)
 
         if (
             data['academic_year_id'] is None
@@ -2788,7 +2824,7 @@ class AddAdmission(GenericAPIView):
                 capacity_error = admission_capacity_error(serializer.validated_data, request.user.og_code)
                 if capacity_error:
                     return self._respond(encryped_header, {"n": 0, "msg": capacity_error, "data": {}})
-                candidate = serializer.save()
+                candidate = serializer.save(must_change_password=True)
 
                 application_number = _value('application_number')
                 if (
@@ -3108,6 +3144,7 @@ class AdmissionList(GenericAPIView):
                 continue
 
             item = CandidateSerializer(candidate_obj).data
+            item.pop('password', None)
 
             item['application_id'] = str(application.id)
             item['application_number'] = (
@@ -3246,6 +3283,7 @@ class AdmissionDetails(GenericAPIView):
             item['student'] = CustomCandidateSerializer(
                 candidate_obj
             ).data
+            item['student'].pop('password', None)
         else:
             item['student'] = {}
 
@@ -3329,6 +3367,9 @@ class UpdateAdmission(GenericAPIView):
         if error_response:
             return error_response
 
+        if error := admission_input_error(request_data):
+            return self._respond(encryped_header, {"n": 0, "msg": error, "data": {}})
+
         application_id = request_data.get('id')
 
         if application_id is None or application_id == "":
@@ -3398,6 +3439,18 @@ class UpdateAdmission(GenericAPIView):
             if field in request_data:
                 data[field] = _value(field)
 
+        if current_college() and data.get("course_id"):
+            course = Course.objects.filter(pk=data["course_id"], isActive=True, og_code=request.user.og_code).first()
+            if course is None:
+                return self._respond(encryped_header, {"n": 0, "msg": "Course is unavailable.", "data": {}})
+            data["department_id"] = admission_department(course, current_college(), request.user.og_code)
+
+        if data.get("email") and str(data["email"]).casefold() != str(candidate.email or "").casefold():
+            if Candidate._base_manager.filter(
+                Q(email__iexact=data["email"]) | Q(username__iexact=data["email"]), isActive=True,
+            ).exclude(pk=candidate.pk).exists():
+                return self._respond(encryped_header, {"n": 0, "msg": "Email already exists.", "data": {}})
+
         if 'student_status' in data:
             data['candidate_status'] = data['student_status']
 
@@ -3425,6 +3478,10 @@ class UpdateAdmission(GenericAPIView):
                 capacity_error = admission_capacity_error(serializer.validated_data, request.user.og_code, candidate)
                 if capacity_error:
                     return self._respond(encryped_header, {"n": 0, "msg": capacity_error, "data": {}})
+                if not Candidate.objects.select_for_update().filter(pk=candidate.pk, isActive=True).first():
+                    return self._respond(encryped_header, {"n": 0, "msg": "Student not found.", "data": {}})
+                if has_student_promotion(candidate.pk, request.user.og_code):
+                    return self._respond(encryped_header, {"n": 0, "msg": "This admission is part of the student’s promotion history and is read-only.", "data": {}})
                 serializer.save()
 
                 application_fields = [
@@ -3715,6 +3772,18 @@ class DeleteAdmission(GenericAPIView):
 
         try:
             with transaction.atomic():
+                candidate = None
+                try:
+                    candidate = Candidate.objects.select_for_update().filter(
+                        id=UUID(str(application.candidate_id)),
+                        isActive=True,og_code=str(request.user.og_code)
+                    ).first()
+                except (ValueError, TypeError):
+                    candidate = None
+
+                if candidate is not None and has_student_promotion(candidate.pk, request.user.og_code):
+                    return self._respond(encryped_header, {"n": 0, "msg": "This admission is part of the student’s promotion history and cannot be deleted.", "data": {}})
+
                 application.isActive = False
                 application.updatedAt = timezone.now()
                 application.updatedBy = str(request.user.id)
@@ -3729,15 +3798,6 @@ class DeleteAdmission(GenericAPIView):
                     application_id=str(application.id),
                     isActive=True,og_code=str(request.user.og_code)
                 ).update(isActive=False)
-
-                candidate = None
-                try:
-                    candidate = Candidate.objects.filter(
-                        id=UUID(str(application.candidate_id)),
-                        isActive=True,og_code=str(request.user.og_code)
-                    ).first()
-                except (ValueError, TypeError):
-                    candidate = None
 
                 if candidate is not None:
                     candidate.isActive = False
@@ -3815,13 +3875,17 @@ class GetCourseStudentList(GenericAPIView):
             return self._respond(encryped_header, response_)
         og_code = str(request.user.og_code)
         selected_class_id = str(request_data.get('class_id') or '')
-        admissions = AdmissionApplication.objects.filter(
-            academic_year_id=academic_year_id, course_id=course_id, og_code=og_code,
-            isActive=True, candidate_id__isnull=False,
-        ).exclude(candidate_id='').order_by('-createdAt', '-id')
-        admission_classes = {}
-        for student_id, class_id in admissions.values_list('candidate_id', 'class_group_id'):
-            admission_classes.setdefault(student_id, class_id)
+        scope_fields = {"course_id": course_id, "academic_year_id": academic_year_id, "semester_id": semester_id}
+        if selected_class_id:
+            scope_fields["class_id"] = selected_class_id
+        integer = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
+        try:
+            validated = {key: integer.run_validation(value) for key, value in scope_fields.items()}
+        except serializers.ValidationError:
+            return self._respond(encryped_header, {"n": 0, "msg": "Select a valid academic year, course, class, and semester.", "data": []})
+        course_id, academic_year_id, semester_id = (validated[key] for key in ("course_id", "academic_year_id", "semester_id"))
+        selected_class_id = str(validated["class_id"]) if "class_id" in validated else ""
+        admission_classes = academic_roster_classes(og_code, academic_year_id, course_id)
 
         student_objs = Candidate.objects.filter(id__in=admission_classes, isActive=True, og_code=og_code)
         students_list = []

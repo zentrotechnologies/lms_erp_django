@@ -5,9 +5,13 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 import jwt
 import uuid
+from helpers.college_scope import CollegeQuerySet, check_instance, scope_queryset
 from helpers.models import TrackingModel
 
-class UserAdminManager(UserManager):
+class UserAdminManager(UserManager.from_queryset(CollegeQuerySet)):
+    def get_queryset(self):
+        return scope_queryset(super().get_queryset())
+
     def _create_user(self, email, password, **extra_fields):
         if not email:
             raise ValueError("The given email must be set")
@@ -112,6 +116,10 @@ class UserAdmin(AbstractBaseUser, TrackingModel):
     REQUIRED_FIELDS = []
 
     objects = UserAdminManager()
+
+    def save(self, *args, **kwargs):
+        check_instance(self)
+        return super().save(*args, **kwargs)
 
     @property
     def token(self):
@@ -253,5 +261,6 @@ class Permissions(TrackingModel):
 
 class CollegeCourses(TrackingModel):
     course_id = models.IntegerField(db_index=True)
+    department_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     college_id = models.CharField(max_length=255, null=True, blank=True, db_index=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)

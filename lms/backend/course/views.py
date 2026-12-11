@@ -1,3 +1,4 @@
+from helpers.master_dependencies import dependency_response
 from schedule.leave_cover import covers_for_day
 from django.shortcuts import render
 import json
@@ -28,8 +29,12 @@ from django.db import transaction
 from django.utils import timezone
 from adminauth.views import save_file,sanitize_filename
 from adminauth.portal import is_portal_admin, person_name
+from adminauth.access_policy import department_courses, department_staff, has_department_menu
 from uuid import UUID
 from adminauth.common import convertcreationdate
+from candidate.academic_roster import academic_roster_classes
+from helpers.college_scope import current_college
+from adminauth.models import CollegeCourses
 from candidate.jwt import CandidateJWTAuthentication
 from schedule.models  import *
 from schedule.serializers import *
@@ -215,6 +220,10 @@ class CollegeCourseFilterList(GenericAPIView):
 
 
         courselistobj = Course.objects.filter(**filter_kwargs).order_by('-createdAt')
+        if college := current_college():
+            courselistobj = courselistobj.filter(pk__in=CollegeCourses.objects.filter(
+                og_code=request.user.og_code, college_id=college, isActive=True,
+            ).values('course_id'))
         if courselistobj.exists():
             page4 = self.paginate_queryset(courselistobj)
             serializer =  CourseSerializer(page4,many=True)
@@ -283,6 +292,10 @@ class CollegeCourseList(GenericAPIView):
             courselistobj = Course.objects.filter(course_status__iexact=course_status,isActive=True,og_code=str(request.user.og_code)).order_by('-createdAt')
         else:
             courselistobj = Course.objects.filter(isActive=True,og_code=str(request.user.og_code)).order_by('-createdAt')
+        if college := current_college():
+            courselistobj = courselistobj.filter(pk__in=CollegeCourses.objects.filter(
+                og_code=request.user.og_code, college_id=college, isActive=True,
+            ).values('course_id'))
 
         if courselistobj.exists():
             serializer = CustomCourseSerializer(courselistobj,many=True)
@@ -635,6 +648,9 @@ class DeleteCourse(GenericAPIView):
         if courseobj is not None:
 
 
+
+            if blocked := dependency_response(request, courseobj):
+                return blocked
 
             serializer = CourseSerializer(courseobj,data=data,partial=True)
             if serializer.is_valid():
@@ -1115,6 +1131,9 @@ class DeleteSubject(GenericAPIView):
                 "msg": "Subject not found",
                 "data": [],
             })
+
+        if blocked := dependency_response(request, subjectobj):
+            return blocked
 
         serializer = SubjectSerializer(
             subjectobj,
@@ -1850,10 +1869,23 @@ class GetFacultySubjectsByAcademicYearCourseClassSemester(GenericAPIView):
         ).values_list("subject_id", flat=True)
         print("course_subject_ids",course_subject_ids)
 
+        faculty_id = str(request.user.id)
+        if selected_faculty := request_data.get("faculty_id"):
+            if is_portal_admin(request.user):
+                faculty_id = str(selected_faculty)
+            elif has_department_menu(request.user, "/admin/lesson-plans"):
+                try:
+                    staff_id = UUID(str(selected_faculty))
+                except (TypeError, ValueError):
+                    return Response({"n": 0, "msg": "Select a valid faculty member."}, status=400)
+                if not (department_courses(request.user).filter(pk=course_id).exists()
+                        and department_staff(request.user).filter(pk=staff_id).exists()):
+                    return Response({"n": 0, "msg": "Select faculty and courses from your department."}, status=403)
+                faculty_id = str(staff_id)
         faculty_subject_ids=list(FacultyCourseAllocation.objects.filter(
             Q(semester_id=semester_id) | Q(semester_id__isnull=True),
             Q(class_id=class_id) | Q(class_id__isnull=True),
-            faculty_id=str(request.user.id), course_id=course_id, academic_year_id=academic_year_id,
+            faculty_id=faculty_id, course_id=course_id, academic_year_id=academic_year_id,
             isActive=True, subject_id__in=course_subject_ids, og_code=str(request.user.og_code),
         ).values_list('subject_id', flat=True))
         print("faculty_subject_ids",faculty_subject_ids)
@@ -1868,7 +1900,7 @@ class GetFacultySubjectsByAcademicYearCourseClassSemester(GenericAPIView):
                     academic_year_id=academic_year_id, course_id=course_id, class_group_id=class_id,
                     semester_id=semester_id, og_code=request.user.og_code, isActive=True,
                 )
-                staff_covers = covers_for_day(request.user.og_code, selected_date).filter(adjacent_faculty_id=str(request.user.id))
+                staff_covers = covers_for_day(request.user.og_code, selected_date).filter(adjacent_faculty_id=faculty_id)
                 covered = TimetableSlot.objects.filter(
                     pk__in=staff_covers.values("slot_id"), timetable_template_id__in=templates.values("id"),
                     og_code=request.user.og_code, isActive=True,
@@ -1934,13 +1966,7 @@ class AllocateSubjectToStudent(GenericAPIView):
 
             students = list(Candidate.objects.select_for_update().filter(id__in=student_ids, og_code=org, isActive=True)
                             .order_by("id"))
-            admissions = AdmissionApplication.objects.filter(
-                candidate_id__in=[str(student_id) for student_id in student_ids], academic_year_id=str(scope["academic_year_id"]),
-                course_id=str(scope["course_id"]), og_code=org, isActive=True,
-            ).order_by("-createdAt", "-id")
-            classes = {}
-            for student_id, class_id in admissions.values_list("candidate_id", "class_group_id"):
-                classes.setdefault(student_id, class_id)
+            classes = academic_roster_classes(org, scope["academic_year_id"], scope["course_id"], student_ids)
             if len(students) != len(student_ids) or any(
                 str(student.id) not in classes
                 or (classes[str(student.id)] or student.class_group_id) != str(scope["class_id"])
@@ -1996,6 +2022,8 @@ class RemoveSubjectFromStudent(GenericAPIView):
         scope = input_serializer.validated_data.copy()
         scope['student_id'] = str(scope['student_id'])
         scope['og_code'] = str(request.user.og_code)
+        if not Course.objects.filter(pk=scope["course_id"], og_code=scope["og_code"], isActive=True).exists():
+            return self._respond(request, 0, "Course is unavailable")
         with transaction.atomic():
             # Use the same student lock as the allocation save.
             student = Candidate.objects.select_for_update().filter(
@@ -2048,13 +2076,23 @@ class BulkUploadLessonPlan(GenericAPIView):
         org = str(request.user.og_code)
         prepared_by = str(request.user.id)
         if faculty_id := request.data.get("faculty_id"):
-            if not is_portal_admin(request.user):
-                return Response({"n": 0, "msg": "Administrator access required."}, status=403)
+            admin = is_portal_admin(request.user)
+            if not admin and not has_department_menu(request.user, "/admin/lesson-plans"):
+                return Response({"n": 0, "msg": "Lesson Plan Management access required."}, status=403)
             try:
                 faculty_id = UUID(faculty_id)
             except (TypeError, ValueError):
                 return self._respond(encryped_header, {"n": 0, "msg": "Select a valid faculty member.", "data": []})
-            faculty = UserAdmin.objects.filter(pk=faculty_id, og_code=org, role=5, isActive=True, deactivate=False).first()
+            staff = UserAdmin.objects.filter(og_code=org, role=5, isActive=True, deactivate=False)
+            if not admin:
+                try:
+                    valid_course = department_courses(request.user).filter(pk=int(course_id or 0)).exists()
+                except (TypeError, ValueError, OverflowError):
+                    valid_course = False
+                if not valid_course:
+                    return Response({"n": 0, "msg": "Select a course from your department."}, status=403)
+                staff = department_staff(request.user)
+            faculty = staff.filter(pk=faculty_id).first()
             if faculty is None:
                 return self._respond(encryped_header, {"n": 0, "msg": "Faculty member not found.", "data": []})
             prepared_by = str(faculty.id)
@@ -2391,6 +2429,9 @@ class BulkUploadLessonPlanLectures(BulkUploadLessonPlan):
 
         org = str(request.user.og_code or "")
         actor = str(request.user.id)
+        faculty_id = str(request.data.get("faculty_id") or actor)
+        if faculty_id != actor and not is_portal_admin(request.user):
+            return respond(0, "Only an administrator can upload on behalf of another faculty member")
         with transaction.atomic():
             course = Course.objects.select_for_update().filter(
                 pk=scope["course_id"], og_code=org, isActive=True,
@@ -2401,17 +2442,27 @@ class BulkUploadLessonPlanLectures(BulkUploadLessonPlan):
                 pk=scope["subject_id"], og_code=org, isActive=True,
             ).only("subject_name").first()
             if not (
-                AcademicYear.objects.filter(pk=scope["academic_year_id"], isActive=True).exists()
+                AcademicYear.objects.filter(pk=scope["academic_year_id"], og_code=org, isActive=True).exists()
                 and ClassGroup.objects.filter(pk=scope["class_id"], og_code=org, isActive=True).exists()
                 and Semester.objects.filter(pk=scope["semester_id"], isActive=True).exists()
                 and subject is not None
             ):
                 return respond(0, "Invalid academic year, class, semester or subject")
+            if not FacultyCourseAllocation.objects.filter(
+                Q(semester_id=scope["semester_id"]) | Q(semester_id__isnull=True),
+                Q(class_id=scope["class_id"]) | Q(class_id__isnull=True),
+                faculty_id=faculty_id, course_id=scope["course_id"], academic_year_id=scope["academic_year_id"],
+                subject_id=scope["subject_id"], og_code=org, isActive=True,
+            ).exists() or not CourseSubjects.objects.filter(
+                Q(class_id=scope["class_id"]) | Q(class_id__isnull=True),
+                course_id=scope["course_id"], semester_no=scope["semester_id"], subject_id=scope["subject_id"], og_code=org, isActive=True,
+            ).exists():
+                return respond(0, "This subject is not assigned to the selected faculty for this academic scope")
             title = title or subject.subject_name
             plan, created = LessonPlan.objects.update_or_create(
-                **scope, title=title, og_code=org,
+                **scope, title=title, og_code=org, prepared_by=faculty_id,
                 defaults={
-                    "prepared_by": actor, "createdBy": actor, "isActive": True,
+                    "createdBy": actor, "isActive": True,
                     "total_planned_lectures": len(units), "status": "PENDING",
                 },
             )
@@ -2454,7 +2505,11 @@ class LessonPlanFilterList(GenericAPIView):
         og_code = str(request.user.og_code)
         ordering = ('createdAt', 'id') if request_data.get('sort') == 'oldest' else ('-createdAt', '-id')
         lesson_plan_objs = LessonPlan.objects.filter(isActive=True, og_code=og_code).order_by(*ordering)
-        if is_portal_admin(request.user):
+        admin = is_portal_admin(request.user)
+        department = request_data.get("plan_scope") == "department" and has_department_menu(request.user, "/admin/lesson-plans")
+        if department and not admin:
+            lesson_plan_objs = lesson_plan_objs.filter(course_id__in=department_courses(request.user))
+        if admin or department:
             if request_data.get("faculty_id"):
                 lesson_plan_objs = lesson_plan_objs.filter(prepared_by=request_data["faculty_id"])
         else:
@@ -2684,7 +2739,10 @@ class GetLessonPlanDetails(GenericAPIView):
             isActive=True,og_code=str(request.user.og_code),
         )
         if not is_portal_admin(request.user):
-            plans = plans.filter(prepared_by=str(request.user.id))
+            own = Q(prepared_by=str(request.user.id))
+            if has_department_menu(request.user, "/admin/lesson-plans"):
+                own |= Q(course_id__in=department_courses(request.user))
+            plans = plans.filter(own)
         lesson_plan_obj = plans.first()
 
         if lesson_plan_obj is None:
@@ -2815,7 +2873,10 @@ class DeleteLessonPlan(GenericAPIView):
             isActive=True,og_code=str(request.user.og_code),
         )
         if not is_portal_admin(request.user):
-            plans = plans.filter(prepared_by=str(request.user.id))
+            own = Q(prepared_by=str(request.user.id))
+            if has_department_menu(request.user, "/admin/lesson-plans"):
+                own |= Q(course_id__in=department_courses(request.user))
+            plans = plans.filter(own)
         lesson_plan_obj = plans.first()
 
         if lesson_plan_obj is None:
@@ -2923,13 +2984,12 @@ class GetDepartmentStaffList(GenericAPIView):
         facultyobj = facultyobj.order_by(*sort_fields.get(request_data.get("sort"), ("-id",)))
         page4 = self.paginate_queryset(facultyobj)
         counts_by_id = {str(faculty.id): faculty.allocation_count for faculty in page4}
-        facultyser = UserAdminSerializer(page4,many=True)
-        for i in facultyser.data:
-            country_object = Country.objects.filter(id=i['country']).first()
-            if country_object is not None:
-                i['country_name'] = country_object.name
-            else:
-                i['country_name'] = ""
+        staff_fields = ("id", "first_name", "middle_name", "last_name", "name", "employee_code", "department_id")
+        faculty_data = [
+            {field: getattr(member, field) for field in staff_fields} for member in page4
+        ]
+        for i in faculty_data:
+            i["id"] = str(i["id"])
             i['allocated_courses_count'] = counts_by_id[i['id']]
 
 
@@ -2941,17 +3001,14 @@ class GetDepartmentStaffList(GenericAPIView):
                 i['department_name'] = ""
 
 
-            if i['specialization'] != "" and i['specialization'] is not None:
-                i['specialization'] = json.loads(i['specialization'])
-
             if i['name'] == '' or i['name'] is None:
-                i['name']=i['first_name']+' '+i['last_name']
+                i['name']=" ".join(filter(None, (i["first_name"], i["last_name"])))
 
 
         response_={
                     "n": 1,
                     "msg": 'Faculty list found successfully',
-                    "data":facultyser.data,
+                    "data": faculty_data,
                     "count":self.paginator.page.paginator.count,
                 }
         if encryped_header == "1" :

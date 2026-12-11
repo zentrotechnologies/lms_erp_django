@@ -14,6 +14,9 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
+from adminauth.access_policy import department_courses, has_department_menu
+from helpers.college_scope import CollegeScope, current_scope, use_scope
+
 from adminauth.models import UserAdmin
 from adminauth.portal import PortalView, is_portal_admin, person_name
 from attendance.models import AttendanceHoliday, FacultyAttendance, LeaveApplication
@@ -82,10 +85,20 @@ def admissions_report(user, query):
     )}
     courses, classes, years = ({str(key): value for key, value in lookup.items()} for lookup in course_labels(user.og_code))
     headers = ("Application", "Student", "Admission number", "Academic year", "Course", "Class", "Status", "Submitted")
-    rows = [[item.application_number, person_name(roster[item.candidate_id]), roster[item.candidate_id].admission_number,
-             years.get(item.academic_year_id), courses.get(item.course_id), classes.get(item.class_group_id),
-             item.admission_confirmation_status, item.submitted_at.date() if item.submitted_at else None]
-            for item in admissions if item.candidate_id in roster]
+    rows = []
+    for item in admissions:
+        candidate = roster.get(item.candidate_id)
+        if candidate is None:
+            continue
+        status = item.admission_confirmation_status
+        # Student Admission reviews update the candidate status, while other admission flows confirm the application.
+        if not status or status.casefold() == "pending":
+            status = candidate.admission_status or status
+        rows.append([
+            item.application_number, person_name(candidate), candidate.admission_number,
+            years.get(item.academic_year_id), courses.get(item.course_id), classes.get(item.class_group_id),
+            status, item.submitted_at.date() if item.submitted_at else None,
+        ])
     return "Admissions Report", headers, rows, ""
 
 
@@ -96,6 +109,8 @@ def syllabus_report(user, query):
     if not is_portal_admin(user):
         staff = UserAdmin.objects.filter(og_code=user.og_code, department_id=user.department_id, role=5, isActive=True) if user.department_id else UserAdmin.objects.none()
         plans = plans.filter(prepared_by__in=[str(member) for member in staff.values_list("pk", flat=True)])
+        if current_scope():
+            plans = plans.filter(course_id__in=department_courses(user))
     plans = list(plans.order_by("academic_year_id", "course_id", "class_id", "semester_id", "subject_id", "id"))
     ids = [plan.id for plan in plans]
     unit_counts = {row["lesson_plan_id"]: row for row in LessonPlanUnit.objects.filter(
@@ -140,6 +155,8 @@ def attendance_report(user, query):
     if end < start or end > staff_today() or (end - start).days > 92:
         raise serializers.ValidationError({"msg": "Select a date range of up to 93 days ending today or earlier."})
     staff = UserAdmin.objects.filter(og_code=user.og_code, role__in=(1, 2, 3, 4, 5), isActive=True).order_by("first_name", "last_name", "id")
+    if not is_portal_admin(user):
+        staff = staff.filter(department_id=user.department_id, role=5, deactivate=False)
     if query.get("faculty_id"):
         staff = staff.filter(pk=serializers.UUIDField().run_validation(query["faculty_id"]))
     staff = list(staff)
@@ -153,9 +170,12 @@ def attendance_report(user, query):
         start_date__lte=end, end_date__gte=start,
     ):
         leaves[row.applicant_id].append((row.start_date, row.end_date))
-    holidays = set(AttendanceHoliday.objects.filter(
+    holidays = defaultdict(set)
+    scope = current_scope()
+    for college_id, day in AttendanceHoliday.objects.filter(
         attendance_org(user.og_code), isActive=True, holiday_date__range=(start, end),
-    ).values_list("holiday_date", flat=True))
+    ).values_list("college_id", "holiday_date"):
+        holidays[college_id if scope else None].add(day)
     rows = []
     for employee in staff:
         day = max(start, employee.joining_date or start)
@@ -169,7 +189,7 @@ def attendance_report(user, query):
                 status = "Missing check-out"
             elif any(first <= day <= last for first, last in leaves[str(employee.id)]):
                 status = "On leave"
-            elif day in holidays:
+            elif day in holidays[employee.college_id if scope else None]:
                 status = "Holiday"
             elif day.weekday() >= 5:
                 status = "Weekly off"
@@ -186,10 +206,15 @@ def salary_slip(user, query):
     employee = user
     if query.get("faculty_id") and admin:
         employee = UserAdmin.objects.filter(pk=serializers.UUIDField().run_validation(query["faculty_id"]),
-                                            og_code=user.og_code, isActive=True, role=5).first()
-    if employee is None or employee.role != 5:
-        raise serializers.ValidationError({"msg": "Select a faculty member with a saved salary rate."})
-    summary = payroll_summary(employee, month)
+                                            og_code=user.og_code, isActive=True, role__in=(1, 2, 3, 4, 5)).first()
+    if employee is None or employee.role not in (1, 2, 3, 4, 5):
+        raise serializers.ValidationError({"msg": "Select a staff member with a saved salary rate."})
+    scope = current_scope()
+    if scope and employee.college_id:
+        with use_scope(CollegeScope(scope.org, employee.college_id, scope.role, scope.actor_id)):
+            summary = payroll_summary(employee, month)
+    else:
+        summary = payroll_summary(employee, month)
     if summary["calculated_amount"] is None:
         raise serializers.ValidationError({"msg": "Payroll needs a salary rate and paid/unpaid settings for approved leave before a slip can be generated."})
     amount = summary["calculated_amount"]
@@ -219,7 +244,12 @@ class AcademicReport(PortalView):
                     "attendance": attendance_report, "salary": salary_slip}
         if report not in handlers:
             return Response({"msg": "Report not found."}, status=404)
-        if not admin and not (report == "salary" and user.role == 5 or report == "syllabus" and user.faculty_sub_role == "HOD"):
+        scope = current_scope()
+        if scope and report in ("admissions", "salary") and user.role != 2:
+            raise PermissionDenied("Organization Admin access is required.")
+        department_report = report in ("syllabus", "attendance") and has_department_menu(user, "/lms/reports")
+        personal_legacy_salary = not scope and report == "salary" and user.role == 5
+        if not admin and not (department_report or personal_legacy_salary):
             raise PermissionDenied()
         title, headers, rows, note = handlers[report](user, request.query_params)
         if request.query_params.get("export") == "excel":

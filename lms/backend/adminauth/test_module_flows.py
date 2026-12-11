@@ -1,5 +1,7 @@
 from datetime import date, datetime, timezone as utc_timezone
 from decimal import Decimal
+from io import BytesIO
+from zipfile import ZipFile
 from urllib.parse import urlencode
 from unittest.mock import patch
 
@@ -11,10 +13,10 @@ from rest_framework.test import APIClient
 from adminauth.models import Country, MainRoles, MenuDetails, Permissions, UserAdmin
 from attendance.models import AttendanceHoliday, CandidateAttendance, FacultyAttendance, FacultySalaryRate, LeaveApplication, LeaveDesignationChange, LeaveType, LeaveTypeAllotment
 from candidate.views import admission_capacity_error
-from candidate.models import AdmissionApplication, Candidate
+from candidate.models import AdmissionApplication, Candidate, CandidateToken
 from course.models import Course, CourseClass, CourseSubjects, FacultyCourseAllocation, LessonPlan, LessonPlanUnit, StudentSubjectAllocation, Subject
 from enrollments.models import Enrollments
-from master.models import AcademicYear, ClassGroup, Semester
+from master.models import AcademicYear, ClassGroup, Department, Semester
 from questionbank.models import Question
 from schedule.models import LectureEntry, TimetableSlot
 from ticket.models import Ticket
@@ -68,6 +70,92 @@ class ModuleFlowTests(TestCase):
         self.assertEqual(response.status_code, status, response.data)
         return response.json()
 
+    def test_bulk_student_promotion_keeps_login_and_academic_history(self):
+        source = self.scope
+        for field, value in {
+            "academic_year_id": self.year.pk, "class_group_id": self.group.pk,
+            "semester_id": self.semester.pk, "course_id": self.course.pk,
+        }.items():
+            setattr(self.student, field, str(value))
+        self.student.admission_status = "Approved"
+        self.student.save()
+        other = Candidate.objects.create_user(
+            email="second@example.test", password="Test-portal-483!", first_name="Second",
+            og_code="TEST", academic_year_id=str(self.year.pk), class_group_id=str(self.group.pk),
+            semester_id=str(self.semester.pk), course_id=str(self.course.pk), admission_status="Confirmed",
+        )
+        application = AdmissionApplication.objects.create(
+            candidate_id=str(self.student.pk), academic_year_id=self.year.pk,
+            class_group_id=self.group.pk, course_id=self.course.pk, og_code="TEST",
+        )
+        punch = CandidateAttendance.objects.create(
+            candidate_id=str(self.student.pk), academic_year_id=str(self.year.pk), subject_id=str(self.subject.pk),
+            course_id=str(self.course.pk), og_code="TEST", absent=False,
+            attendance_date=date(2026, 8, 1), class_id=str(self.group.pk), semester_id=str(self.semester.pk),
+        )
+        second_year = AcademicYear.objects.create(
+            academic_year_name="2027-28", start_date=date(2027, 6, 1), end_date=date(2028, 5, 31), og_code="TEST",
+        )
+        second_semester = Semester.objects.create(semester_number=2, semester_name="Semester 2")
+        group = ClassGroup.objects.create(class_name="Second year", division="A", semester_ids=[second_semester.pk], og_code="TEST")
+        mapping = CourseClass.objects.create(course_id=self.course.pk, class_id=group.pk, max_enrollment=2, og_code="TEST")
+        scope = {
+            "course_id": self.course.pk, "source_year": self.year.pk, "source_class": self.group.pk,
+            "target_year": second_year.pk, "target_class": group.pk, "target_semester": second_semester.pk,
+        }
+        route = "student-promotion"
+        self.get("candidate", route, client=self.as_user(self.teacher), status=403)
+        self.assertEqual(len(self.get("candidate", route)["data"]["courses"]), 1)
+        self.assertEqual(len(self.post("candidate", route, scope)["data"]["students"]), 2)
+        self.assertFalse(Enrollments.objects.filter(candidate=str(self.student.pk)).exists())
+        selected = {**scope, "student_ids": [str(self.student.pk), str(other.pk)]}
+        preview = self.post("candidate", route, selected)["data"]["preview_token"]
+        mapping.max_enrollment = 1
+        mapping.save()
+        self.post("candidate", route, {"preview_token": preview}, status=400)
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.academic_year_id, str(source["academic_year_id"]))
+        self.assertEqual(Enrollments.objects.filter(og_code="TEST").count(), 0)
+        mapping.max_enrollment = 2
+        mapping.save()
+        self.assertEqual(self.post("candidate", route, {"preview_token": preview})["data"]["promoted"], 2)
+        self.post("candidate", route, {"preview_token": preview}, status=400)
+        self.student.refresh_from_db()
+        self.assertTrue(self.student.check_password("Test-portal-483!"))
+        self.assertEqual(self.student.email, "student@example.test")
+        self.assertEqual(self.student.academic_year_id, str(second_year.pk))
+        self.assertEqual(self.student.class_group_id, str(group.pk))
+        self.assertEqual(self.student.semester_id, str(second_semester.pk))
+        self.assertEqual(Enrollments.objects.filter(candidate=str(self.student.pk)).count(), 2)
+        old = Enrollments.objects.get(candidate=str(self.student.pk), academic_year_id=self.year.pk)
+        self.assertEqual(old.semester_id, self.semester.pk)
+        self.assertEqual(old.application_id, str(application.pk))
+        self.assertEqual(Enrollments.objects.get(candidate=str(self.student.pk), academic_year_id=second_year.pk).semester_id, second_semester.pk)
+        self.assertEqual(self.post("candidate", "update-admission", {"id": application.pk, "semester_id": self.semester.pk})["n"], 0)
+        self.assertEqual(self.post("candidate", "delete-admission", {"id": application.pk})["n"], 0)
+        application.refresh_from_db()
+        punch.refresh_from_db()
+        self.assertTrue(application.isActive)
+        self.assertEqual(punch.academic_year_id, str(self.year.pk))
+        self.assertTrue(StudentSubjectAllocation.objects.filter(student_id=str(self.student.pk), academic_year_id=self.year.pk).exists())
+
+        target = {"academic_year_id": second_year.id, "course_id": self.course.id,
+                  "class_id": group.id, "semester_id": second_semester.id}
+        roster = self.post("candidate", "get-course-student-list", target)["data"]
+        self.assertEqual({row["id"] for row in roster}, {str(self.student.pk), str(other.pk)})
+        CourseSubjects.objects.create(course_id=self.course.id, class_id=group.id, semester_no=second_semester.id,
+                                      subject_id=self.subject.id, og_code="TEST")
+        allocation = {**target, "subject_ids": [self.subject.id], "student_ids": [str(self.student.pk)]}
+        other_group = ClassGroup.objects.create(class_name="Second year", division="B", semester_ids=[second_semester.pk], og_code="TEST")
+        CourseClass.objects.create(course_id=self.course.id, class_id=other_group.id, og_code="TEST")
+        CourseSubjects.objects.create(course_id=self.course.id, class_id=other_group.id, semester_no=second_semester.id,
+                                      subject_id=self.subject.id, og_code="TEST")
+        wrong_class = self.post("course", "allocate-subjects-to-student", {**allocation, "class_id": other_group.id})
+        self.assertEqual(wrong_class["n"], 0)
+        self.assertFalse(StudentSubjectAllocation.objects.filter(student_id=str(self.student.pk), academic_year_id=second_year.id).exists())
+        self.assertEqual(self.post("course", "allocate-subjects-to-student", allocation)["n"], 1)
+        self.assertTrue(StudentSubjectAllocation.objects.filter(student_id=str(self.student.pk), academic_year_id=second_year.id).exists())
+
     def test_role_login_and_self_profile(self):
         MainRoles.objects.bulk_create([MainRoles(id=1, name="Admin"), MainRoles(id=6, name="Student")])
         payload = {"username": "student", "password": "Test-portal-483!", "role": 1}
@@ -95,6 +183,72 @@ class ModuleFlowTests(TestCase):
         self.assertEqual([row["menu_name"] for row in self.get("adminauth", "my-menu", client=student)["data"]], ["Learning", "Library"])
         self.assertEqual(self.post("adminauth", "add-permission", {**grants, "menu_id": []})["n"], 1)
         self.assertEqual(self.get("adminauth", "my-menu", client=student)["data"], [])
+
+    def test_admission_password_setup_and_admin_reset(self):
+        MainRoles.objects.create(id=6, name="Student")
+        payload = {
+            "first_name": "Sample", "email": "new-student@example.test", "mobilenumber": "9765401234",
+            "academic_year_id": self.year.pk, "course_id": self.course.pk,
+            "class_group_id": self.group.pk, "semester_id": self.semester.pk,
+        }
+        password = "Mango!Orbit-7248"
+        forbidden = self.post("candidate", "add-admission", {**payload, "password": password},
+                              client=self.as_user(self.teacher), status=403)
+        self.assertEqual(forbidden["n"], 0)
+        self.assertEqual(self.post("candidate", "add-admission", {**payload, "password": "123"})["n"], 0)
+        configured = self.post("candidate", "add-admission", {**payload, "password": password})
+        self.assertEqual(configured["n"], 1, configured)
+        self.assertNotIn("password", configured["data"])
+        student = Candidate.objects.get(email=payload["email"])
+        self.assertTrue(student.check_password(password))
+        self.assertTrue(student.must_change_password)
+        fallback_payload = {**payload, "email": "starter@example.test", "mobilenumber": "9876509876"}
+        starter = self.post("candidate", "add-admission", fallback_payload)
+        self.assertEqual(starter["n"], 1, starter)
+        self.assertTrue(Candidate.objects.get(email=fallback_payload["email"]).check_password(fallback_payload["mobilenumber"][-6:]))
+
+        client = APIClient()
+        credentials = {"username": student.email, "role": 6, "password": password}
+        login = self.post("adminauth", "login", credentials, client=client)
+        self.assertTrue(login["data"]["must_change_password"])
+        self.assertEqual(login["menuItems"], [])
+        client.credentials(HTTP_AUTHORIZATION="Bearer " + login["token"])
+        blocked = self.get("adminauth", "my-profile", client=client, status=403)
+        self.assertEqual(blocked["code"], "password_change_required")
+        self.get("attendance", "student-attendance", client=client, status=403)
+        self.get("adminauth", "my-menu", client=client, status=403)
+        chosen = "Flamingo!Brook-9185"
+        change = {"current_password": password, "new_password": chosen}
+        self.post("adminauth", "change-password", {**change, "current_password": "incorrect"}, client=client, status=400)
+        self.post("adminauth", "change-password", change, client=client)
+        self.get("adminauth", "my-profile", client=client, status=401)
+        client.credentials()
+        credentials["password"] = chosen
+        login = self.post("adminauth", "login", credentials, client=client)
+        self.assertFalse(login["data"]["must_change_password"])
+        client.credentials(HTTP_AUTHORIZATION="Bearer " + login["token"])
+        self.get("adminauth", "my-profile", client=client)
+        reset = f"admissions/{configured['data']['application_id']}/reset-password"
+        replacement = {"new_password": "Harbor!Juniper-8349"}
+        self.post("candidate", reset, replacement, client=client, status=403)
+        self.post("candidate", reset, replacement, client=self.as_user(self.teacher), status=403)
+        with patch.object(self.admin, "og_code", "OTHER"):
+            self.post("candidate", reset, replacement, status=404)
+        self.post("candidate", reset, {"new_password": chosen}, status=400)
+        self.post("candidate", reset, replacement)
+        self.assertFalse(CandidateToken.objects.filter(user_id=str(student.pk), isActive=True).exists())
+        client.credentials()
+        self.assertEqual(self.post("adminauth", "login", credentials, client=client)["n"], 0)
+        credentials["password"] = replacement["new_password"]
+        login = self.post("adminauth", "login", credentials, client=client)
+        self.assertTrue(login["data"]["must_change_password"])
+        client.credentials(HTTP_AUTHORIZATION="Bearer " + login["token"])
+        self.get("adminauth", "my-profile", client=client, status=403)
+        self.post("adminauth", "change-password", {
+            "current_password": replacement["new_password"], "new_password": "Pineapple!Orbit-5196",
+        }, client=client)
+        student.refresh_from_db()
+        self.assertFalse(student.must_change_password)
 
     def test_password_reset_is_single_use(self):
         client = APIClient()
@@ -128,7 +282,18 @@ class ModuleFlowTests(TestCase):
         slot_id = template["data"]["slots"][0]["id"]
         result = self.post("schedule", "slot-edit", {"slot_id": slot_id, "subject_id": self.subject.id, "faculty_id": str(self.teacher.id)})
         self.assertEqual(result["n"], 1, result)
-        self.assertEqual(self.get("schedule", "my-timetable?date=2026-12-10", client=teacher)["data"][0]["timetable_slot_id"], slot_id)
+        timetable_url = "my-timetable?date=2026-12-10"
+        self.assertEqual(self.get("schedule", timetable_url, client=teacher)["data"][0]["timetable_slot_id"], slot_id)
+        self.assertEqual(self.get("schedule", timetable_url, client=student)["data"], [])
+        self.student.academic_year_id = str(self.year.id)
+        self.student.course_id = str(self.course.id)
+        self.student.class_group_id = str(self.group.id)
+        self.student.semester_id = str(self.semester.id)
+        self.student.save()
+        student_slots = self.get("schedule", timetable_url, client=student)["data"]
+        self.assertEqual([row["timetable_slot_id"] for row in student_slots], [slot_id])
+        self.assertEqual(student_slots[0]["lecturer"], "teacher")
+        self.get("schedule", timetable_url, status=403)
         lecture = {**self.scope, "lecture_date": "2026-12-10", "timetable_slot_id": slot_id,
                    "subject_id": self.subject.id, "teaching_method": "Demonstration",
                    "lesson_plan_units": [{"unit_id": unit.id, "status": "INCOMPLETE", "lecture_count": "1.0"}]}
@@ -143,10 +308,18 @@ class ModuleFlowTests(TestCase):
         }, client=teacher)
         self.assertEqual(invalid["n"], 0)
         self.assertTrue(CandidateAttendance.objects.get(candidate_id=self.student.id).absent)
+        report_url = "student-attendance?from_date=2026-12-10&to_date=2026-12-10"
+        with patch("attendance.student_workspace.timezone.localdate", return_value=date(2026, 12, 10)):
+            self.assertEqual(self.get("attendance", report_url, client=student)["data"]["marked"], 0)
+        self.get("attendance", report_url, client=teacher, status=403)
         marked = self.post("attendance", "mark-candidate-attendance", {
             **attendance, "candidate_ids": [str(self.student.id), str(self.student.id)],
         }, client=teacher)
         self.assertEqual(len(marked["data"]), 1)
+        with patch("attendance.student_workspace.timezone.localdate", return_value=date(2026, 12, 10)):
+            report = self.get("attendance", report_url, client=student)["data"]
+        self.assertEqual((report["marked"], report["present"], report["percentage"]), (1, 1, 100))
+        self.assertEqual(report["subjects"][0]["code"], self.subject.subject_code)
         saved = LectureEntry.objects.get(timetable_slot_id=slot_id)
         roster = self.post("schedule", "get-students-list-for-the-lecture", {"register_scope": "college", "lecture_entry_id": saved.id})
         self.assertEqual(roster["data"][0]["attendance_percentage"], 100)
@@ -165,6 +338,12 @@ class ModuleFlowTests(TestCase):
         with patch("adminauth.dashboard.timezone.localdate", return_value=date(2026, 12, 10)):
             stats = self.get("adminauth", "dashboard-statistics?weeks=4", client=student)["data"]
         self.assertEqual(stats["attendance"], {"present": 1, "absent": 0, "marked": 1})
+
+    def test_timetable_rejects_invalid_dates_and_unrepresentable_weeks(self):
+        teacher = self.as_user(self.teacher)
+        for value in ("2026-02-30", "2026-13-01", "9999-12-31"):
+            with self.subTest(value=value):
+                self.get("schedule", "my-timetable?date=" + value, status=400, client=teacher)
 
     def test_holiday_validation_and_calendar(self):
         self.assertEqual(self.post("attendance", "add-holiday", {"holiday_date": "bad", "name": "Festival"})["n"], 0)
@@ -188,6 +367,7 @@ class ModuleFlowTests(TestCase):
             course_id=str(self.course.id), class_group_id=str(self.group.id),
         )
         self.assertEqual(self.post("candidate", "get-course-student-list")["n"], 0)
+        self.assertEqual(self.post("candidate", "get-course-student-list", {**self.scope, "semester_id": "invalid"})["n"], 0)
         before = self.post("candidate", "get-course-student-list", self.scope)["data"][0]
         self.assertEqual(before["subject_count"], 1)
         self.assertNotIn("password", before)
@@ -258,6 +438,36 @@ class ModuleFlowTests(TestCase):
         self.assertEqual(self.post("ticket", "get-ticket-counts-api", {"enddate": "bad"})["n"], 0)
         counts = self.post("ticket", "get-ticket-counts-api")["data"]
         self.assertEqual((counts["allticket"], counts["openticket"], counts["pendingticket"], counts["unassignedticket"]), (2, 1, 1, 1))
+
+    def test_admissions_report_uses_reviewed_status_and_rejects_invalid_scope(self):
+        self.student.admission_status = "Approved"
+        self.student.save(update_fields=["admission_status"])
+        AdmissionApplication.objects.create(
+            candidate_id=str(self.student.id), og_code="TEST", academic_year_id=str(self.year.id),
+            course_id=str(self.course.id), class_group_id=str(self.group.id),
+        )
+        route = "academic/admissions"
+        self.get("reports", route, client=self.as_user(self.teacher), status=403)
+        self.get("reports", route + "?course_id=abc", status=400)
+        rows = self.get("reports", route)["data"]["rows"]
+        self.assertEqual(rows[0][6], "Approved")
+
+    def test_profile_only_resolves_department_in_the_employees_organization(self):
+        department = Department.objects.create(og_code="TEST", department_name="Computer Science")
+        unrelated = Department.objects.create(og_code="OTHER", department_name="Other college")
+        self.teacher.department_id = department.pk
+        self.teacher.work_group = "Group II"
+        self.teacher.joining_date = date(2022, 3, 15)
+        self.teacher.save(update_fields=["department_id", "work_group", "joining_date"])
+        client = self.as_user(self.teacher)
+        profile = self.get("adminauth", "my-profile", client=client)["data"]
+        self.assertEqual((profile["department"], profile["work_group"], profile["joining_date"]),
+                         ("Computer Science", "Group II", "2022-03-15"))
+        self.teacher.department_id = unrelated.pk
+        self.teacher.save(update_fields=["department_id"])
+        self.assertIsNone(self.get("adminauth", "my-profile", client=client)["data"]["department"])
+        student = self.get("adminauth", "my-profile", client=self.as_user(self.student))["data"]
+        self.assertNotIn("employment_type", student)
 
     def test_report_calculates_active_and_inactive_colleges(self):
         UserAdmin.objects.create(name="Main college", user_type=3, is_parent_college=True, status=True, og_code="TEST")
@@ -447,7 +657,7 @@ class ModuleFlowTests(TestCase):
         self.assertSetEqual(set(FacultyCourseAllocation.objects.filter(isActive=True).values_list("subject_id", flat=True)),
                             {self.subject.id, second.id})
 
-    def test_leave_cover_two_stage_review_and_lock(self):
+    def test_leave_cover_acceptance_then_single_review_and_lock(self):
         designation = Designation.objects.create(role_code="LECTURER", role_name="Lecturer", og_code="TEST")
         UserAdmin.objects.filter(pk=self.teacher.id).update(designation=designation.id, department_id=11)
         self.teacher.refresh_from_db()
@@ -476,13 +686,29 @@ class ModuleFlowTests(TestCase):
         result = self.post("attendance", "apply-leave", request, client=teacher)
         self.assertEqual(result["n"], 1, result)
         leave_id = result["data"]["id"]
-        self.assertEqual(self.post("attendance", "review-leave", {"id": leave_id, "level": "HOD", "status": "APPROVED"})["n"], 0)
-        admin_review = self.post("attendance", "review-leave", {"id": leave_id, "level": "ADMIN", "status": "APPROVED"})
-        self.assertEqual(admin_review["data"]["status"], "PENDING")
-        self.assertEqual(self.post("attendance", "delete-leave", {"id": leave_id}, client=teacher)["n"], 0)
-        self.assertEqual(self.post("attendance", "update-leave", {"id": leave_id, **request}, client=teacher)["n"], 0)
+        self.assertEqual(self.post("attendance", "leave-list")["data"], [])
+        self.assertEqual(self.post("attendance", "leave-list", client=self.as_user(hod))["data"], [])
+        self.assertEqual(self.post("attendance", "review-leave", {"id": leave_id, "level": "ADMIN", "status": "APPROVED"})["n"], 0)
+        incoming = self.get("attendance", "leave-cover-requests", client=self.as_user(substitute))["data"]
+        self.assertEqual(len(incoming), 1)
+        self.assertEqual(self.post("attendance", "leave-cover-requests", {
+            "id": incoming[0]["id"], "status": "DECLINED",
+        }, client=self.as_user(substitute))["n"], 1)
+        replacement = UserAdmin.objects.create_user(email="replacement@example.test", role=5, user_type=5,
+            faculty_sub_role="TEACHER", department_id=11, og_code="TEST")
+        request["adjacent_assignments"][0]["faculty_id"] = str(replacement.id)
+        updated = self.post("attendance", "update-leave", {"id": leave_id, **request}, client=teacher)
+        self.assertEqual(updated["n"], 1, updated)
+        substitute = replacement
+        incoming = self.get("attendance", "leave-cover-requests", client=self.as_user(substitute))["data"]
+        self.assertEqual(self.post("attendance", "leave-cover-requests", {
+            "id": incoming[0]["id"], "status": "ACCEPTED",
+        }, client=self.as_user(substitute))["n"], 1)
+        self.assertEqual(self.post("attendance", "leave-list")["data"][0]["id"], leave_id)
         hod_review = self.post("attendance", "review-leave", {"id": leave_id, "level": "HOD", "status": "APPROVED"}, client=self.as_user(hod))
         self.assertEqual(hod_review["data"]["status"], "APPROVED")
+        self.assertEqual(self.post("attendance", "delete-leave", {"id": leave_id}, client=teacher)["n"], 0)
+        self.assertEqual(self.post("attendance", "update-leave", {"id": leave_id, **request}, client=teacher)["n"], 0)
         self.assertEqual(self.get("schedule", f"my-timetable?date={day}", client=teacher)["data"], [])
         covered = self.get("schedule", f"my-timetable?date={day}", client=self.as_user(substitute))["data"]
         self.assertEqual(covered[0]["timetable_slot_id"], slot_id)
@@ -511,6 +737,14 @@ class ModuleFlowTests(TestCase):
         outcome = self.post("attendance", "review-leave", {"id": leave.id, "level": "HOD", "status": "REJECTED"})
         self.assertEqual(outcome["data"]["status"], "REJECTED")
         self.assertEqual(self.post("attendance", "delete-leave", {"id": leave.id}, client=self.as_user(self.teacher))["n"], 0)
+
+    def test_staff_import_rejects_invalid_workbook_without_saving_records(self):
+        binary = BytesIO()
+        with ZipFile(binary, "w"):
+            pass
+        workbook = SimpleUploadedFile("attendance.xlsx", binary.getvalue())
+        self.post("attendance", "staff-attendance-import", {"file": workbook}, format="multipart", status=400)
+        self.assertFalse(FacultyAttendance.objects.exists())
 
     def test_staff_excel_import_accepts_the_sample_layout(self):
         from io import BytesIO
@@ -568,3 +802,91 @@ class ModuleFlowTests(TestCase):
                                                             "TeachingMethod", "ScheduleDate", "COMapping", "Remarks"))
         finally:
             workbook.close()
+
+
+    def test_leave_pay_allocations_use_dates_in_selected_order(self):
+        designation = Designation.objects.create(role_code="MIX", role_name="Lecturer", og_code="TEST")
+        UserAdmin.objects.filter(pk=self.teacher.id).update(designation=designation.id)
+        self.teacher.refresh_from_db()
+        for name in ("Paid leave", "Casual leave"):
+            kind = LeaveType.objects.create(leave_type_name=name, og_code="TEST", is_paid=True)
+            LeaveTypeAllotment.objects.create(academic_year_id=self.year.id, designation_id=designation.id,
+                leave_type_id=kind.id, allowed=2, og_code="TEST")
+        request = {"start_date": "2026-12-07", "end_date": "2026-12-12", "reason": "Test ordered allocation",
+                   "leave_allocations": [{"leave_type": "Paid leave", "days": 2}, {"leave_type": "Casual leave", "days": 2},
+                                         {"leave_type": "Unpaid (salary deduction)", "days": 2}]}
+        teacher = self.as_user(self.teacher)
+        result = self.post("attendance", "apply-leave", request, client=teacher)
+        self.assertEqual(result["n"], 1, result)
+        parts = result["data"]["leave_allocations"]
+        self.assertEqual([part["start_date"] for part in parts], ["2026-12-07", "2026-12-09", "2026-12-11"])
+        approved = self.post("attendance", "review-leave", {"id": result["data"]["id"], "level": "ADMIN", "status": "APPROVED"})
+        self.assertEqual(approved["data"]["status"], "APPROVED")
+        self.assertEqual([value["available"] for value in self.post(
+            "attendance", "my-leave-balance", {"academic_year_id": self.year.id}, client=teacher,
+        )["data"]], [0, 0])
+        with patch("attendance.staff_workspace.staff_today", return_value=date(2026, 12, 14)):
+            data = self.get("attendance", f"staff-payroll?faculty_id={self.teacher.id}&month=2026-12")["data"]
+        self.assertEqual([row["status"] for row in data["rows"][6:11]], ["Paid leave"] * 4 + ["Unpaid leave"])
+
+
+    def test_current_academic_year_switch_clears_previous_current(self):
+        AcademicYear.objects.filter(pk=self.year.id).update(is_current=True, status=True)
+        next_year = AcademicYear.objects.create(academic_year_name="2027-28", og_code="TEST",
+            start_date="2027-06-01", end_date="2028-05-31", status=False)
+        response = self.post("master", "set-academicyear-status", {"id": next_year.id})
+        self.assertEqual(response["n"], 1, response)
+        self.assertEqual(list(AcademicYear.objects.filter(og_code="TEST", is_current=True).values_list("id", flat=True)), [next_year.id])
+        next_year.refresh_from_db()
+        self.assertTrue(next_year.status)
+        self.assertFalse(AcademicYear.objects.get(pk=self.year.id).status)
+
+
+    def test_staff_attendance_period_filter_preserves_today_record(self):
+        from datetime import datetime
+        from django.utils import timezone
+        for day in ("2025-01-10", "2026-02-15", "2026-12-09", "2026-12-10"):
+            FacultyAttendance.objects.create(faculty_id=str(self.teacher.id), og_code="TEST", attendance_date=day,
+                check_in=timezone.make_aware(datetime.fromisoformat(day + "T09:00")))
+        with patch("attendance.staff_workspace.staff_today", return_value=date(2026, 12, 10)):
+            client = self.as_user(self.teacher)
+            filtered = self.get("attendance", "staff-punch?date=2026-02-15", client=client)
+            self.assertEqual([row["date"] for row in filtered["data"]], ["2026-02-15"])
+            self.assertEqual(filtered["today_record"]["date"], "2026-12-10")
+            self.assertEqual(len(self.get("attendance", "staff-punch?month=2026-12", client=client)["data"]), 2)
+            self.assertEqual(len(self.get("attendance", "staff-punch?year=2026", client=client)["data"]), 3)
+            self.get("attendance", "staff-punch?month=2026-12&year=2026", client=client, status=400)
+
+    def test_e_resources_admin_crud_and_published_catalog(self):
+        url = "/api/course/electronic-resources"
+        teacher = self.as_user(self.teacher)
+        student = self.as_user(self.student)
+        payload = {"title": "Introduction to Computing", "category": "COURSE", "url": "https://example.test/course", "is_published": False}
+        self.assertEqual(teacher.post(url, payload, format="json").status_code, 403)
+        result = self.client.post(url, payload, format="json")
+        self.assertEqual(result.status_code, 201, result.data)
+        detail = url + "/" + str(result.data["data"]["id"])
+        self.assertEqual(student.get(detail).status_code, 404)
+        self.assertEqual(self.client.patch(detail, {"is_published": True, "author": "Sample Faculty"}, format="json").status_code, 200)
+        listed = student.get(url + "?search=computing&category=COURSE")
+        self.assertEqual(listed.data["count"], 1)
+        self.assertEqual(teacher.get(detail).status_code, 200)
+        self.assertEqual(self.client.patch(detail, {"url": "javascript:alert(1)"}, format="json").status_code, 400)
+        self.assertEqual(self.client.delete(detail).status_code, 200)
+        self.assertEqual(student.get(detail).status_code, 404)
+
+    def test_admin_can_submit_own_leave_and_export_staff_salary(self):
+        from decimal import Decimal
+        from attendance.models import FacultySalaryRate
+        result = self.post("attendance", "apply-leave", {
+            "start_date": "2026-12-10", "end_date": "2026-12-10", "reason": "Personal work",
+            "leave_allocations": [{"leave_type": "Unpaid (salary deduction)", "days": 1}],
+        })
+        self.assertEqual(result["n"], 1, result)
+        self.assertEqual(result["data"]["applicant_type"], "admin")
+        FacultySalaryRate.objects.create(faculty_id=self.admin.id, og_code="TEST",
+            effective_month="2026-11-01", monthly_amount=Decimal("40000"))
+        response = self.client.get(f"/api/reports/academic/salary?faculty_id={self.admin.id}&month=2026-11&export=excel")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("spreadsheetml", response["Content-Type"])
+        self.assertTrue(b"".join(response.streaming_content).startswith(b"PK"))

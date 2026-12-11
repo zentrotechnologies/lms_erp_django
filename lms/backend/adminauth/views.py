@@ -26,6 +26,8 @@ from django.db.models import OuterRef, Q, Subquery
 from candidate.models import *
 from candidate.serializers import *
 from django.db import transaction
+from helpers.college_scope import current_college
+from master.models import College, OrganizationCollegeSettings
 from course.serializers import *
 import json
 def sanitize_filename(filename):
@@ -70,6 +72,23 @@ def apply_college_faculty_fields(data, request_data, default_sub_role=None):
         data["department_id"] = request_data.get("department")
 
     return data
+
+def faculty_role_error(data, org, employee=None):
+    role = data.get("faculty_sub_role", getattr(employee, "faculty_sub_role", None))
+    if role not in (None, "", "TEACHER", "HOD", "STAFF"):
+        return "Select a valid faculty role."
+    if role != "HOD":
+        return None
+    try:
+        department_id = int(data.get("department_id", getattr(employee, "department_id", None)) or 0)
+    except (ValueError, TypeError):
+        department_id = 0
+    if not 0 < department_id <= 2**63 - 1 or not Department.objects.filter(
+        pk=department_id, og_code=org, isActive=True, status=True,
+    ).exists():
+        return "Assign an active department to the Head of Department."
+    return None
+
 
 #super admin
 class AddAdmin(GenericAPIView):
@@ -127,6 +146,7 @@ class AddAdmin(GenericAPIView):
 # Authentication
 # ==============================================================================================================
 class UserLogin(GenericAPIView):
+    @transaction.atomic
     def post(self,request):
         encryped_header = ""
         if 'encrypted' in request.headers.keys():
@@ -196,7 +216,7 @@ class UserLogin(GenericAPIView):
 
 
         if role_obj.id == 6:
-            students = list(Candidate.objects.filter(isActive=True).filter(Q(username=username) | Q(email=username))[:2])
+            students = list(Candidate.objects.select_for_update().filter(isActive=True).filter(Q(username=username) | Q(email=username)).order_by("id")[:2])
             user_object = students[0] if len(students) == 1 else None
         elif role_obj.id == 7:
             user_object=Parent.objects.filter(isActive=True).filter(Q(username=username) | Q(email=username)).first()
@@ -240,18 +260,33 @@ class UserLogin(GenericAPIView):
                 token_model.objects.filter(user_id=user_object.id).update(isActive=False)
                 user_token = token_model.objects.create(user_id=user_object.id, authToken=user_object.token)
 
-                menu_items = granted_menu_items(user_object)
+                password_required = role_obj.id == 6 and user_object.must_change_password
+                menu_items = [] if password_required else granted_menu_items(user_object)
 
 
                 if role_obj.id == 6:
                     user_data = {
                         'id': str(user_object.id), 'role': 6, 'name': person_name(user_object),
                         'username': user_object.username, 'email': user_object.email,
+                        'must_change_password': password_required,
+                        'college_name': College.objects.filter(pk=user_object.college_id, og_code=user_object.og_code, isActive=True).values_list('college_name', flat=True).first()
+                            if user_object.college_id and user_object.college_id.isascii() and user_object.college_id.isdecimal() else None,
                     }
                 else:
                     user_data = user_ser.data
                     user_data.pop("password", None)
                     user_data['is_teaching'] = is_teaching_staff(user_object)
+                    user_data['multi_college'] = OrganizationCollegeSettings.objects.filter(pk=user_object.og_code, enabled=True).exists()
+                    if user_data['multi_college'] and user_object.college_id and user_object.college_id.isascii() and user_object.college_id.isdecimal():
+                        user_data['college_name'] = College.objects.filter(pk=user_object.college_id, og_code=user_object.og_code, isActive=True).values_list('college_name', flat=True).first()
+                college_id = str(user_object.college_id or "")
+                if college_id.isascii() and college_id.isdecimal() and len(college_id) <= 18:
+                    branding = College.objects.filter(
+                        pk=int(college_id), og_code=user_object.og_code, isActive=True, status=True,
+                    ).values("college_name", "university_name", "address").first()
+                    if branding:
+                        user_data["college_name"] = branding["college_name"]
+                        user_data["college_subtitle"] = branding["university_name"] or branding["address"]
                 user_data['designation_name']=designation_name
 
                 response_={
@@ -1155,14 +1190,14 @@ class AddFaculty(GenericAPIView):
         if data['designation'] is not None and data['designation'] !='':
             designation_obj=Designation.objects.filter(id=data['designation'],og_code=str(request.user.og_code),is_active=True).first()
             if designation_obj is not None:
-                if str(designation_obj.role_code).upper()=='HOD':
-                    data["faculty_sub_role"]='HOD'
+                if not data.get("faculty_sub_role") and str(designation_obj.role_code).upper() == "HOD":
+                    data["faculty_sub_role"] = "HOD"
 
                     
         data['user_type'] = 5
         data['role'] = 5
         data['og_code'] = str(request.user.og_code)
-        data['college_id'] = str(request.user.id)
+        data['college_id'] = current_college() or str(request.user.id)
         data['createdBy'] = str(request.user.id)
         data['password'] = make_password('Default@123')
         userid = request.user.id
@@ -1175,6 +1210,10 @@ class AddFaculty(GenericAPIView):
                 data['parent_college'] = str(adminobj.member_of)
                 
 
+
+        if error := faculty_role_error(data, request.user.og_code):
+            response = {"n": 0, "msg": error, "data": []}
+            return Response(encrypt_data(json.dumps(response)) if encryped_header == "1" else response)
 
         serializer = UserAdminSerializer(data=data)
         if serializer.is_valid():
@@ -1390,6 +1429,7 @@ class UpdateFaculty(GenericAPIView):
             data['specialization'] = request_data.get("specialization") #json.loads
             data['languages'] = request_data.get("languages")
             data['alternate_mobilenumber'] = request_data.get('alternate_mobilenumber') or None 
+            data = apply_college_faculty_fields(data, request_data)
             print("data",data)
             email_object = UserAdmin.objects.filter(isActive=True,email=data['email']).exclude(id=facultyid).first()
             if email_object is not None:
@@ -1423,15 +1463,18 @@ class UpdateFaculty(GenericAPIView):
 
             facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type__in=[5,1,3],id=facultyid).first()
             if facultyobj is not None: 
-                if data['designation'] is not None and data['designation'] !='':
-                    designation_obj=Designation.objects.filter(id=data['designation'],og_code=str(request.user.og_code),is_active=True).first()
-                    if designation_obj is not None:
-                        if str(designation_obj.role_code).upper()=='HOD':
-                            data["faculty_sub_role"] = "HOD"
-                        elif facultyobj.faculty_sub_role == "HOD" and designation_obj.id != facultyobj.designation:
-                            data["faculty_sub_role"] = None
+                if not data.get("faculty_sub_role") and data["designation"]:
+                    designation = Designation.objects.filter(
+                        pk=data["designation"], og_code=og_code, is_active=True,
+                    ).first()
+                    if designation and str(designation.role_code).upper() == "HOD":
+                        data["faculty_sub_role"] = "HOD"
+                    elif designation and facultyobj.faculty_sub_role == "HOD" and designation.pk != facultyobj.designation:
+                        data["faculty_sub_role"] = None
 
-
+                if error := faculty_role_error(data, og_code, facultyobj):
+                    response = {"n": 0, "msg": error, "data": []}
+                    return Response(encrypt_data(json.dumps(response)) if encryped_header == "1" else response)
 
                 serializer = UserAdminSerializer(facultyobj,data=data,partial=True)
                 if serializer.is_valid():
@@ -1709,8 +1752,15 @@ class AddPermission(GenericAPIView):
             designation = available_designations(request.user).select_for_update().filter(id=role_id).first()
             if designation is None:
                 return api_response(0, "Designation not found in your college.")
-            if MenuDetails.objects.filter(id__in=menu_ids, isActive=True).count() != len(menu_ids):
+            menus = list(MenuDetails.objects.filter(id__in=menu_ids, isActive=True))
+            if len(menus) != len(menu_ids):
                 return api_response(0, "One or more selected menus are unavailable.")
+            from adminauth.access_policy import menu_available_to_designation
+            from helpers.college_scope import current_scope
+
+            code = (designation.role_code or "").upper()
+            if current_scope() and any(not menu_available_to_designation(menu.menu_path, code) for menu in menus):
+                return api_response(0, "One or more menus are outside the selected permission group's access.")
             previous = Permissions.objects.filter(role_id=designation.id)
             existing_ids = set(previous.filter(menu_id__in=menu_ids).values_list("menu_id", flat=True))
             previous.exclude(menu_id__in=menu_ids).update(isActive=False)
@@ -1751,7 +1801,12 @@ class GetPermission(GenericAPIView):
             menu = by_id.get(item["menu_id"])
             if menu:
                 item.update(menu_path=menu.menu_path, menu_name=menu.menu_name, parent_id=menu.parent_id, menu_icon=menu.menu_icon)
-        return Response({"n": 1, "msg": "Designation permissions loaded.", "data": data})
+        from adminauth.access_policy import menu_available_to_designation
+        from helpers.college_scope import current_scope
+
+        code = (designation.role_code or "").upper()
+        allowed = [item.pk for item in active_menus if menu_available_to_designation(item.menu_path, code)] if current_scope() else None
+        return Response({"n": 1, "msg": "Designation permissions loaded.", "data": data, "allowed_menu_ids": allowed})
 class GetUserTypePermission(GenericAPIView):
     def post(self,request):
         data = {}

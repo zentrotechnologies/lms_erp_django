@@ -3,6 +3,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
+from adminauth.access_policy import department_courses, has_department_menu
 from adminauth.portal import PortalView, is_portal_admin, person_name
 from candidate.models import Candidate
 from course.models import CourseClass
@@ -25,11 +26,15 @@ class BatchAssignment(serializers.Serializer):
 
 class PracticalBatches(PortalView):
     def scope(self, request, payload, lock=False):
-        if not is_portal_admin(request.user) and (lock or getattr(request.user, "role", None) != 5 or payload.get("roster") == "1"):
+        admin = is_portal_admin(request.user)
+        hod = has_department_menu(request.user, "/admin/practical-batches")
+        if not (admin or hod) and (lock or getattr(request.user, "role", None) != 5 or payload.get("roster") == "1"):
             raise PermissionDenied()
         fields = BatchScope(data=payload)
         fields.is_valid(raise_exception=True)
         scope = {**fields.validated_data, "og_code": request.user.og_code}
+        if hod and not admin and not department_courses(request.user).filter(pk=scope["course_id"]).exists():
+            raise PermissionDenied("Select a course from your department.")
         groups = ClassGroup.objects.select_for_update() if lock else ClassGroup.objects.all()
         group = groups.filter(pk=scope["class_id"], og_code=scope["og_code"], isActive=True).first()
         if group is None or str(scope["semester_id"]) not in map(str, group.semester_ids or []):
@@ -51,7 +56,7 @@ class PracticalBatches(PortalView):
 
     def get(self, request):
         scope = self.scope(request, request.query_params)
-        fields = ("id", "name", "student_ids") if is_portal_admin(request.user) else ("id", "name")
+        fields = ("id", "name", "student_ids") if is_portal_admin(request.user) or has_department_menu(request.user, "/admin/practical-batches") else ("id", "name")
         batches = list(PracticalBatch.objects.filter(**scope, isActive=True).order_by("name", "id").values(*fields))
         students = []
         if request.query_params.get("roster") == "1":

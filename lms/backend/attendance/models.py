@@ -1,8 +1,8 @@
 from django.db import models
-from helpers.models import TrackingModel
+from helpers.models import CollegeRecord, OrganizationCatalogRecord, TrackingModel
 
 
-class CandidateAttendance(TrackingModel):
+class CandidateAttendance(CollegeRecord):
     # Legacy attendance model retained for existing APIs/data.
     candidate_id = models.CharField(max_length=255, null=True, blank=True, db_index=True)
     timetable_slot_id = models.CharField(max_length=255, null=True, blank=True, db_index=True)
@@ -20,7 +20,7 @@ class CandidateAttendance(TrackingModel):
 
 
 
-class LectureAttendanceDetail(TrackingModel):
+class LectureAttendanceDetail(CollegeRecord):
     attendance_session_id = models.BigIntegerField(db_index=True)#CandidateAttendance
     student_id = models.CharField(max_length=255, db_index=True)
     attendance_status = models.CharField(max_length=20, db_index=True)
@@ -31,7 +31,7 @@ class LectureAttendanceDetail(TrackingModel):
 
 
 
-class FacultyAttendance(TrackingModel):
+class FacultyAttendance(CollegeRecord):
     faculty_id = models.CharField(max_length=255, db_index=True)
     attendance_date = models.DateField(db_index=True,null=True, blank=True)
     check_in = models.DateTimeField(null=True, blank=True)
@@ -48,7 +48,7 @@ class FacultyAttendance(TrackingModel):
         unique_together = ('faculty_id', 'attendance_date')
 
 
-class AttendanceHoliday(TrackingModel):
+class AttendanceHoliday(CollegeRecord):
     holiday_date = models.DateField(db_index=True)
     name = models.CharField(max_length=150)
     og_code = models.CharField(max_length=150, null=True, blank=True)
@@ -56,16 +56,20 @@ class AttendanceHoliday(TrackingModel):
         db_table = 'attendance_holiday'
         ordering = ('holiday_date',)
         constraints = [
-            models.UniqueConstraint(fields=('og_code', 'holiday_date'), name='unique_college_holiday_date'),
+            models.UniqueConstraint(fields=('og_code', 'holiday_date'), condition=models.Q(college_id__isnull=True),
+                                    name='unique_org_holiday_default'),
+            models.UniqueConstraint(fields=('og_code', 'college_id', 'holiday_date'), condition=models.Q(college_id__isnull=False),
+                                    name='unique_college_holiday_date'),
         ]
 
 
 
 
-class LeaveApplication(TrackingModel):
+class LeaveApplication(CollegeRecord):
     applicant_type = models.CharField(max_length=20, db_index=True)
     applicant_id = models.CharField(max_length=255, db_index=True)
     leave_type = models.CharField(max_length=100)
+    leave_allocations = models.JSONField(default=list, blank=True)
     start_date = models.DateField(null=True, blank=True)
     end_date = models.DateField(null=True, blank=True)
     number_of_days = models.DecimalField(max_digits=5, decimal_places=1)
@@ -85,7 +89,7 @@ class LeaveApplication(TrackingModel):
     review_remarks = models.TextField(null=True, blank=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
 
-class LeaveAdjacentLecture(TrackingModel):
+class LeaveAdjacentLecture(CollegeRecord):
     leave_application_id = models.CharField(max_length=255, db_index=True)
     lecture_date = models.DateField(db_index=True)
     period_number = models.PositiveSmallIntegerField()
@@ -99,7 +103,7 @@ class LeaveAdjacentLecture(TrackingModel):
         db_table = 'attendance_leave_adjacent_lecture'
 
 
-class LeaveType(TrackingModel):
+class LeaveType(OrganizationCatalogRecord):
     leave_type_name = models.CharField(max_length=255, unique=True, db_index=True)
     is_paid = models.BooleanField(null=True, blank=True)
     units = models.CharField(max_length=50, default="Days")
@@ -109,7 +113,8 @@ class LeaveType(TrackingModel):
         db_table = 'attendance_leave_type'
 
 
-class LeaveTypeAllotment(TrackingModel):
+class LeaveTypeAllotment(CollegeRecord):
+    college_policy = True
     leave_type_id = models.BigIntegerField(db_index=True)
     designation_id = models.BigIntegerField(db_index=True)
     academic_year_id = models.BigIntegerField(db_index=True)
@@ -119,10 +124,15 @@ class LeaveTypeAllotment(TrackingModel):
     og_code = models.CharField(max_length=150, null=True, blank=True)
     class Meta:
         db_table = 'attendance_leave_type_allotment'
-        unique_together = ('leave_type_id', 'designation_id', 'academic_year_id')
+        constraints = [
+            models.UniqueConstraint(fields=('og_code', 'leave_type_id', 'designation_id', 'academic_year_id'),
+                                    condition=models.Q(college_id__isnull=True), name='unique_org_leave_default'),
+            models.UniqueConstraint(fields=('og_code', 'college_id', 'leave_type_id', 'designation_id', 'academic_year_id'),
+                                    condition=models.Q(college_id__isnull=False), name='unique_college_leave_override'),
+        ]
 
 
-class FacultySalaryRate(TrackingModel):
+class FacultySalaryRate(CollegeRecord):
     faculty_id = models.UUIDField(db_index=True)
     effective_month = models.DateField()
     monthly_amount = models.DecimalField(max_digits=12, decimal_places=2)
@@ -134,7 +144,7 @@ class FacultySalaryRate(TrackingModel):
         ]
 
 
-class LeaveDesignationChange(TrackingModel):
+class LeaveDesignationChange(CollegeRecord):
     employee_id = models.UUIDField(db_index=True)
     previous_designation_id = models.BigIntegerField(null=True)
     effective_date = models.DateField()

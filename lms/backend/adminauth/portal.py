@@ -20,6 +20,7 @@ from adminauth.jwt import UserAdminJWTAuthentication
 from adminauth.models import UserAdmin, UserAdminToken
 from candidate.jwt import CandidateJWTAuthentication
 from candidate.models import Candidate, CandidateToken
+from helpers.college_scope import use_scope
 from usermanagement.models import Designation
 
 ADMIN_ROLES = (1, 2, 3, 4)
@@ -56,10 +57,12 @@ def is_teaching_staff(user, designation=None):
 
 
 class PortalAuthentication(BaseAuthentication):
+    allow_password_change = False
+
     def authenticate(self, request):
         result = UserAdminJWTAuthentication().authenticate(request)
         if result is None:
-            result = CandidateJWTAuthentication().authenticate(request)
+            result = CandidateJWTAuthentication(allow_password_change=self.allow_password_change).authenticate(request)
         if result is None:
             return None
         user, _ = result
@@ -69,6 +72,10 @@ class PortalAuthentication(BaseAuthentication):
 
     def authenticate_header(self, request):
         return "Bearer"
+
+
+class PortalPasswordChangeAuthentication(PortalAuthentication):
+    allow_password_change = True
 
 
 class PortalView(APIView):
@@ -89,9 +96,10 @@ class SelfProfile(PortalView):
         }
         if student:
             from course.models import Course
-            from master.models import ClassGroup, Semester
+            from master.models import AcademicYear, ClassGroup, Semester
 
             lookups = (
+                ("academic_year", AcademicYear, user.academic_year_id, "academic_year_name", {"og_code": user.og_code}),
                 ("course", Course, user.course_id, "course_name", {"og_code": user.og_code}),
                 ("class_name", ClassGroup, user.class_group_id, "class_name", {"og_code": user.og_code}),
                 ("semester", Semester, user.semester_id, "semester_name", {}),
@@ -100,6 +108,11 @@ class SelfProfile(PortalView):
                 data[field] = model.objects.filter(pk=key, **scope).values_list(name, flat=True).first() if str(key).isdigit() else None
             data.update(roll_number=user.roll_number, admission_number=user.admission_number)
         else:
+            from master.models import Department
+
+            department = Department.objects.filter(
+                pk=user.department_id, og_code=user.og_code, isActive=True,
+            ).values_list("department_name", flat=True).first() if user.department_id else None
             designation = Designation.objects.filter(
                 id=user.designation, og_code=user.og_code, isActive=True, is_active=True
             ).first()
@@ -107,6 +120,8 @@ class SelfProfile(PortalView):
                 designation=designation.role_name if designation else None,
                 employee_code=user.employee_code,
                 official_email=user.official_email,
+                department=department, work_group=user.work_group, work_category=user.work_category,
+                employment_type=user.employment_type, joining_date=user.joining_date,
                 is_teaching=is_teaching_staff(user, designation),
             )
         return Response({"n": 1, "data": data})
@@ -114,10 +129,19 @@ class SelfProfile(PortalView):
 
 class PortalFaculty(PortalView):
     def get(self, request):
+        from adminauth.access_policy import department_staff, has_department_menu
+
         if not is_portal_admin(request.user):
+            allowed = any(has_department_menu(request.user, path) for path in (
+                "/admin/lecture-register", "/admin/lesson-plans", "/lms/reports",
+            ))
+            if allowed:
+                faculty = department_staff(request.user).order_by("first_name", "last_name", "id")
+                return Response({"n": 1, "data": [{"id": str(user.id), "name": person_name(user)} for user in faculty]})
             return Response({"n": 0, "msg": "Administrator access required."}, status=403)
+        roles = (*ADMIN_ROLES, 5) if request.query_params.get("include_staff") == "1" else (5,)
         faculty = UserAdmin.objects.filter(
-            og_code=request.user.og_code, role=5, isActive=True, deactivate=False,
+            og_code=request.user.og_code, role__in=roles, isActive=True, deactivate=False,
         ).order_by("first_name", "last_name", "id")
         return Response({"n": 1, "data": [{"id": str(user.id), "name": person_name(user)} for user in faculty]})
 
@@ -159,14 +183,21 @@ def password_error(password, user):
     return None
 
 
-def save_password(user, password):
+def save_password(user, password, *, require_change=False):
     user.set_password(password)
-    user.save(update_fields=["password"])
-    tokens = CandidateToken if isinstance(user, Candidate) else UserAdminToken
+    fields = ["password"]
+    student = isinstance(user, Candidate)
+    if student:
+        user.must_change_password = require_change
+        fields.append("must_change_password")
+    with use_scope(None):
+        user.save(update_fields=fields)
+    tokens = CandidateToken if student else UserAdminToken
     tokens.objects.filter(user_id=user.id, isActive=True).update(isActive=False)
 
 
 class PortalChangePassword(PortalView):
+    authentication_classes = [PortalPasswordChangeAuthentication]
     throttle_classes = [ChangeThrottle]
 
     def post(self, request):

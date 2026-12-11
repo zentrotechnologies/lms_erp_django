@@ -4,6 +4,7 @@ from django.contrib import admin
 from django.urls import path,include
 from .import views as v
 from .workspace import MyTimetable
+from .visiting_lectures import GuestRegister, VisitingLectures, VisitingLectureSlots
 
 
 urlpatterns = [
@@ -63,5 +64,8 @@ urlpatterns = [
     path('complete-saved-lecture-unit', v.CompleteSavedLectureUnit.as_view(), name='complete-saved-lecture-unit'),
     path('get-students-list-for-the-lecture',v.GetStidentsListForTheLecture.as_view(),name='get-students-list-for-the-lecture'),
     path("executed-lecture-entry-list",v.ExecutedLectureEntryList.as_view(),name="executed-lecture-entry-list",),
+    path("visiting-lectures", VisitingLectures.as_view()),
+    path("visiting-lectures/slots", VisitingLectureSlots.as_view()),
+    path("visiting-lectures/<int:visit_id>/register", GuestRegister.as_view()),
     path("my-timetable", MyTimetable.as_view(), name="my-timetable"),
 ]

@@ -1,5 +1,5 @@
 from django.db import models
-from helpers.models import TrackingModel
+from helpers.models import CollegeRecord, OrganizationCatalogRecord, TrackingModel
 
 
 class Schedule(TrackingModel):
@@ -32,7 +32,7 @@ class ScheduleCollegeMapping(TrackingModel):
     og_code = models.CharField(max_length=150, null=True, blank=True)
 
 
-class TimetableTemplate(TrackingModel):
+class TimetableTemplate(CollegeRecord):
     template_name = models.CharField(max_length=150)
     academic_year_id = models.BigIntegerField(db_index=True)
     course_id = models.BigIntegerField(db_index=True)
@@ -44,7 +44,7 @@ class TimetableTemplate(TrackingModel):
     created_by = models.CharField(max_length=255)
     og_code = models.CharField(max_length=150, null=True, blank=True)
 
-class PracticalBatch(TrackingModel):
+class PracticalBatch(CollegeRecord):
     academic_year_id = models.BigIntegerField()
     course_id = models.BigIntegerField()
     class_id = models.BigIntegerField()
@@ -62,7 +62,7 @@ class PracticalBatch(TrackingModel):
         ]
 
 
-class TimetableSlot(TrackingModel):
+class TimetableSlot(CollegeRecord):
     timetable_template_id = models.BigIntegerField(db_index=True)
     period_number = models.PositiveSmallIntegerField()#lecture no
     day_of_week = models.PositiveSmallIntegerField()
@@ -88,7 +88,7 @@ class TimetableSlot(TrackingModel):
 
 
 
-class LectureEntry(TrackingModel):
+class LectureEntry(CollegeRecord):
     academic_year_id = models.BigIntegerField(db_index=True)
     course_id = models.BigIntegerField(db_index=True)
     class_id = models.BigIntegerField(db_index=True)
@@ -108,7 +108,7 @@ class LectureEntry(TrackingModel):
     created_by = models.CharField(max_length=255)
     og_code = models.CharField(max_length=150, null=True, blank=True)
 
-class RescheduleLog(TrackingModel):
+class RescheduleLog(CollegeRecord):
     schedule_id = models.CharField(max_length=255, null=True, blank=True, db_index=True)
     old_start_date = models.DateField(null=True, blank=True)
     old_end_date = models.DateField(null=True, blank=True)
@@ -120,3 +120,25 @@ class RescheduleLog(TrackingModel):
     new_end_time = models.CharField(max_length=255, null=True, blank=True)
     reschedule_reason = models.TextField(null=True, blank=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
+class VisitingLecture(TrackingModel):
+    og_code = models.CharField(max_length=150, db_index=True)
+    home_college_id = models.CharField(max_length=255)
+    host_college_id = models.CharField(max_length=255)
+    faculty_id = models.CharField(max_length=255, db_index=True)
+    slot_id = models.BigIntegerField(db_index=True)
+    lecture_date = models.DateField(db_index=True)
+    subject_id = models.BigIntegerField()
+    start_time = models.TimeField()
+    end_time = models.TimeField()
+    status = models.CharField(max_length=24, default="PENDING_HOME")
+    home_reviewed_by = models.CharField(max_length=255, blank=True, default="")
+    home_reviewed_at = models.DateTimeField(null=True)
+    override_reason = models.TextField(blank=True, default="")
+    faculty_reviewed_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=("og_code", "slot_id", "lecture_date"),
+            condition=models.Q(isActive=True, status__in=("PENDING_HOME", "PENDING_FACULTY", "APPROVED", "CONDUCTED")),
+            name="unique_open_visiting_lecture",
+        )]

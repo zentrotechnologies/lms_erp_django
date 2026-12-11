@@ -1,6 +1,6 @@
 from django.db import models
 from django.utils.translation import gettext_lazy as _
-from helpers.models import TrackingModel
+from helpers.models import CollegeRecord, OrganizationCatalogRecord, TrackingModel
 
 
 
@@ -19,6 +19,11 @@ class Sub_Category(TrackingModel):
     tags = models.TextField(null=True, blank=True)
     status = models.BooleanField(default=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
+class OrganizationCollegeSettings(models.Model):
+    og_code = models.CharField(max_length=150, primary_key=True)
+    enabled = models.BooleanField(default=False)
+
+
 class College(TrackingModel):
     college_code = models.CharField(max_length=50, unique=True)
     college_name = models.CharField(max_length=255)
@@ -49,7 +54,7 @@ class AcademicYear(TrackingModel):
     def __str__(self):
         return self.academic_year_name or ""
 
-class Department(TrackingModel):
+class Department(CollegeRecord):
     og_code = models.CharField(max_length=50, null=True, blank=True)
     college_id = models.CharField(max_length=50, null=True, blank=True)
     department_code = models.CharField(max_length=50, null=True, blank=True)
@@ -65,7 +70,7 @@ class Semester(TrackingModel):
     status = models.BooleanField(default=True)
     
 
-class ClassGroup(TrackingModel):
+class ClassGroup(CollegeRecord):
     # course_id = models.BigIntegerField(db_index=True)
     semester_ids = models.JSONField(default=list, blank=True)
     class_name = models.CharField(max_length=150)

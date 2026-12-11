@@ -3,6 +3,9 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
+from adminauth.access_policy import department_courses, has_department_menu
+from helpers.college_scope import current_scope
+
 from adminauth.models import UserAdmin
 from adminauth.portal import PortalView, is_portal_admin, person_name
 from course.models import Course, LessonPlan, LessonPlanExecution, LessonPlanUnit, Subject
@@ -13,7 +16,7 @@ from master.models import AcademicYear, ClassGroup, Semester
 class StaffLectureReport(PortalView):
     def get(self, request):
         user = request.user
-        if not isinstance(user, UserAdmin) or not (is_portal_admin(user) or user.faculty_sub_role == "HOD"):
+        if not isinstance(user, UserAdmin) or not (is_portal_admin(user) or has_department_menu(user, "/lms/staff-lecture-report")):
             raise PermissionDenied()
         org = user.og_code
         faculty = UserAdmin.objects.filter(og_code=org, role=5, isActive=True).order_by("first_name", "last_name", "id")
@@ -22,6 +25,8 @@ class StaffLectureReport(PortalView):
         faculty_options = [{"id": str(member.id), "name": person_name(member)} for member in faculty]
         names = {member["id"]: member["name"] for member in faculty_options}
         plans = LessonPlan.objects.filter(og_code=org, isActive=True, prepared_by__in=names)
+        if current_scope() and not is_portal_admin(user):
+            plans = plans.filter(course_id__in=department_courses(user))
         if member := request.query_params.get("faculty_id"):
             validated = str(serializers.UUIDField().run_validation(member))
             plans = plans.filter(prepared_by=validated)

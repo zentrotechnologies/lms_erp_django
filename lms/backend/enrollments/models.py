@@ -1,20 +1,21 @@
 from django.db import models
-from helpers.models import TrackingModel
+from helpers.models import CollegeRecord, TrackingModel
 
 
-class Enrollments(TrackingModel):
+class Enrollments(CollegeRecord):
     # Candidate is UUID-backed, so it remains a string identifier.
     candidate = models.CharField(max_length=255, db_index=True)
     course = models.CharField(max_length=255, db_index=True)
     schedule = models.CharField(max_length=255, db_index=True)
     enrollments_status = models.CharField(max_length=50, null=True, blank=True, db_index=True)
     source = models.CharField(max_length=50, null=True, blank=True)
-    college_id = models.CharField(max_length=255, null=True, blank=True)
+    college_id = models.CharField(max_length=255, null=True, blank=True, db_index=True)
     declined_rsn = models.TextField(null=True, blank=True)
 
     # College allocation fields
     academic_year_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     class_group_id = models.BigIntegerField(null=True, blank=True, db_index=True)
+    semester_id = models.BigIntegerField(null=True, blank=True)
     enrollment_number = models.CharField(max_length=100, null=True, blank=True, unique=True)
     enrollment_date = models.DateField(null=True, blank=True)
     application_id = models.CharField(

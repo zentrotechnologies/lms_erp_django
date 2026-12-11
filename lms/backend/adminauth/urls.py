@@ -2,9 +2,13 @@ from . import views
 from . import portal
 from .dashboard import DashboardStatistics
 from .navigation import MyMenu
+from .organization_workspace import OrganizationCollegeAssignments, OrganizationWorkspace
 from django.urls import include, path
 
 urlpatterns = [
+    path("organization/colleges", OrganizationWorkspace.as_view()),
+    path("organization/colleges/<int:college_id>", OrganizationWorkspace.as_view()),
+    path("organization/colleges/<int:college_id>/assignments", OrganizationCollegeAssignments.as_view()),
     #Authentication
     path('login',views.UserLogin.as_view(), name='post'),
     path('logout',views.UserLogout.as_view(), name='post'),

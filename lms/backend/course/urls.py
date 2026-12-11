@@ -1,3 +1,4 @@
+from .electronic_resources import ElectronicResourceCatalog
 from django.contrib import admin
 from django.urls import path,include
 from .import views as v
@@ -5,6 +6,8 @@ from .workspace import DownloadStudyMaterial, MaterialPublication, StudyMaterial
 
 
 urlpatterns = [
+        path("electronic-resources", ElectronicResourceCatalog.as_view()),
+        path("electronic-resources/<int:resource_id>", ElectronicResourceCatalog.as_view()),
 
         path('add-course',v.AddCourse.as_view(),name='post'),
         path('college-course-filter-list',v.CollegeCourseFilterList.as_view(),name='post'),

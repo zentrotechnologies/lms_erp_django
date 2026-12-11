@@ -8,7 +8,7 @@ from rest_framework.response import Response
 
 from adminauth.models import UserAdmin
 from adminauth.portal import PortalView, is_portal_admin
-from attendance.models import CandidateAttendance
+from attendance.student_workspace import marked_student_attendance
 from candidate.models import Candidate
 from course.models import LessonPlan, StudentSubjectAllocation
 from course.workspace import visible_materials
@@ -79,10 +79,7 @@ class DashboardStatistics(PortalView):
         return data
 
     def student_data(self, user, start, today, week_dates):
-        attendance = CandidateAttendance.objects.filter(
-            Q(updatedAt__isnull=False) | Q(absent=False),
-            candidate_id=str(user.id), isActive=True, og_code=user.og_code, attendance_date__range=(start, today),
-        )
+        attendance = marked_student_attendance(user).filter(attendance_date__range=(start, today))
         weekly = {
             row["week"]: (row["present"], row["total"])
             for row in attendance.order_by().annotate(week=TruncWeek("attendance_date", output_field=DateField()))

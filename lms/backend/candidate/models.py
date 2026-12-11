@@ -6,10 +6,14 @@ from django.utils.translation import gettext_lazy as _
 import jwt
 import uuid
 
-from helpers.models import TrackingModel
+from helpers.college_scope import CollegeQuerySet, check_instance, scope_queryset
+from helpers.models import CollegeRecord, OrganizationCatalogRecord, TrackingModel
 
 
-class CandidateManager(UserManager):
+class CandidateManager(UserManager.from_queryset(CollegeQuerySet)):
+    def get_queryset(self):
+        return scope_queryset(super().get_queryset())
+
     def _create_user(self, email, password, **extra_fields):
         if not email:
             raise ValueError("The given email must be set")
@@ -121,10 +125,16 @@ class Candidate(AbstractBaseUser, TrackingModel):
     local_pincode = models.CharField(max_length=20,null=True,blank=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
 
+    must_change_password = models.BooleanField(default=False, editable=False)
+
     EMAIL_FIELD = "email"
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = []
     objects = CandidateManager()
+
+    def save(self, *args, **kwargs):
+        check_instance(self)
+        return super().save(*args, **kwargs)
 
     @property
     def token(self):
@@ -163,7 +173,7 @@ class CandidateToken(TrackingModel):
     source = models.CharField(max_length=50, null=True, blank=True)
 
 
-class CandidateDocuments(TrackingModel):
+class CandidateDocuments(CollegeRecord):
     user_id = models.CharField(max_length=255, null=True, db_index=True)
     document_id = models.IntegerField(null=True, db_index=True)
     document_name = models.CharField(max_length=255, null=True)
@@ -182,7 +192,7 @@ class candidateOtp(TrackingModel):
     mobileotp = models.CharField(max_length=10, null=True, blank=True)
     emailotp = models.CharField(max_length=10, null=True, blank=True)
 
-class AdmissionApplication(TrackingModel):
+class AdmissionApplication(CollegeRecord):
     candidate_id = models.CharField(max_length=255,null=True,blank=True,db_index=True,)
     application_number = models.CharField(max_length=255,null=True,blank=True,unique=True,)
     academic_year_id = models.CharField(max_length=255,null=True,blank=True,db_index=True,)
@@ -207,7 +217,7 @@ class AdmissionApplication(TrackingModel):
     rejection_reason = models.TextField(null=True,blank=True,)
     og_code = models.CharField(max_length=255,null=True,blank=True,)
 
-class CandidateEducation(TrackingModel):
+class CandidateEducation(CollegeRecord):
     candidate_id = models.CharField(max_length=255,null=True,blank=True,db_index=True,)
     application_id = models.CharField(max_length=255,null=True,blank=True,db_index=True,)
     previous_exam_passed = models.CharField(max_length=255,null=True,blank=True,)
@@ -220,7 +230,7 @@ class CandidateEducation(TrackingModel):
     cgpa = models.CharField(max_length=50,null=True,blank=True,)
     eligibility_number = models.CharField(max_length=100,null=True,blank=True,)
     og_code = models.CharField(max_length=150, null=True, blank=True)
-class CandidatePhotoSignature(TrackingModel):
+class CandidatePhotoSignature(CollegeRecord):
     candidate_id = models.CharField(max_length=255,null=True,blank=True,db_index=True,)
     application_id = models.CharField(max_length=255,null=True,blank=True,db_index=True,)
     photo_url = models.TextField(null=True,blank=True,)

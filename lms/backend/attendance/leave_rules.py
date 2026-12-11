@@ -2,8 +2,10 @@ from datetime import timedelta
 from decimal import Decimal
 
 from adminauth.models import UserAdmin
+from django.db.models import Q
 from master.models import AcademicYear
 
+from .leave_payments import UNPAID_LEAVE, leave_segments
 from .models import LeaveApplication, LeaveDesignationChange, LeaveType, LeaveTypeAllotment
 from .staff_workspace import staff_today
 
@@ -24,13 +26,17 @@ def leave_balances(employee, year, exclude_leave=None):
         employee_id=employee.id, og_code=employee.og_code, isActive=True,
     ).order_by("effective_date", "id"))
     types = {kind.id: kind for kind in LeaveType.objects.filter(og_code=employee.og_code, isActive=True)}
-    grants = LeaveTypeAllotment.objects.filter(
+    grants = LeaveTypeAllotment._base_manager.filter(
+        Q(college_id__isnull=True) | Q(college_id=employee.college_id),
         og_code=employee.og_code, academic_year_id__in=[entry.id for entry in years],
         leave_type_id__in=types, isActive=True,
     ).order_by("id")
     by_scope = {}
     for grant in grants:
-        by_scope.setdefault((grant.academic_year_id, grant.designation_id), []).append(grant)
+        policies = by_scope.setdefault((grant.academic_year_id, grant.designation_id), {})
+        key = grant.leave_type_id
+        if key not in policies or grant.college_id:
+            policies[key] = grant
     requests = list(LeaveApplication.objects.filter(
         applicant_id=str(employee.id), og_code=employee.og_code, isActive=True,
         start_date__lte=year.end_date, end_date__isnull=False,
@@ -49,20 +55,21 @@ def leave_balances(employee, year, exclude_leave=None):
         else:
             next_change = next((item for item in changes if item.effective_date > entry.end_date), None)
             designation = next_change.previous_designation_id if next_change else employee.designation
-        for grant in by_scope.get((entry.id, designation), ()):
+        for grant in by_scope.get((entry.id, designation), {}).values():
             kind = types[grant.leave_type_id]
             carry = min(grant.carry_forward_cap, max(Decimal(0), previous.get(kind.id, Decimal(0))))
             planned = approved = Decimal(0)
             for request in requests:
-                if request.leave_type.casefold() != kind.leave_type_name.casefold():
-                    continue
-                start, end = max(entry.start_date, request.start_date), min(entry.end_date, request.end_date)
-                if start > end:
-                    continue
-                quantity = leave_days(start, end, request.day_type)
-                planned += quantity
-                if request.status == "APPROVED":
-                    approved += quantity
+                for leave_type, part_start, part_end in leave_segments(request):
+                    if leave_type.casefold() != kind.leave_type_name.casefold():
+                        continue
+                    start, end = max(entry.start_date, part_start), min(entry.end_date, part_end)
+                    if start > end:
+                        continue
+                    quantity = leave_days(start, end, request.day_type)
+                    planned += quantity
+                    if request.status == "APPROVED":
+                        approved += quantity
             total = grant.allowed + grant.opening_balance + carry
             results.append({
                 "id": grant.id, "leave_type_id": kind.id, "leave_type": kind.leave_type_name,
@@ -90,10 +97,11 @@ def validate_leave_balance(employee, leave_type, start, end, day_type, exclude_l
         until = min(year.end_date, end)
         if until < cursor:
             continue
-        balance = next((row for row in leave_balances(employee, year, exclude_leave)
-                        if row["leave_type_id"] == leave_type.id), None)
-        if balance is None or balance["available"] < leave_days(cursor, until, day_type):
-            return f"Insufficient {leave_type.leave_type_name} balance for {year.academic_year_name}."
+        if leave_type != UNPAID_LEAVE:
+            balance = next((row for row in leave_balances(employee, year, exclude_leave)
+                            if row["leave_type_id"] == leave_type.id), None)
+            if balance is None or balance["available"] < leave_days(cursor, until, day_type):
+                return f"Insufficient {leave_type.leave_type_name} balance for {year.academic_year_name}."
         cursor = until + timedelta(days=1)
         if cursor > end:
             return None

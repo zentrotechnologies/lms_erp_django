@@ -1,4 +1,5 @@
 from django.conf import settings
+from helpers.college_scope import scope_authenticated_user
 from django.core.exceptions import ObjectDoesNotExist
 from rest_framework import exceptions
 from rest_framework.response import Response
@@ -24,6 +25,8 @@ class CustomAPIException(ValidationError):
 
 
 class CandidateJWTAuthentication(BaseAuthentication):
+    def __init__(self, *, allow_password_change=False):
+        self.allow_password_change = allow_password_change
 
     def authenticate(self, request):
 
@@ -46,7 +49,7 @@ class CandidateJWTAuthentication(BaseAuthentication):
             payload = jwt.decode(token, settings.SECRET_KEY, algorithms="HS256")
        
             user_id = payload['id']
-            useradmin = Candidate.objects.get(id=user_id)
+            useradmin = Candidate._base_manager.get(id=user_id, isActive=True)
             # if source == "web":
             #     useradminTok = UserAdminToken.objects.filter(
             #         authToken=token, user_id=useradmin.id, isActive=True).first()
@@ -62,6 +65,12 @@ class CandidateJWTAuthentication(BaseAuthentication):
                    
                 }
                 raise CustomAPIException(error_msg)              
+            if useradmin.must_change_password and not self.allow_password_change:
+                raise exceptions.PermissionDenied({
+                    "code": "password_change_required",
+                    "msg": "Change your student password before using the portal.",
+                })
+            scope_authenticated_user(request, useradmin)
             return (useradmin, token)
 
         except jwt.ExpiredSignatureError as ex:

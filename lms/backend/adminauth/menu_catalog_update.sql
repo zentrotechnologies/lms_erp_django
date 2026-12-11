@@ -88,6 +88,7 @@ WITH desired(name, path, parent_id, sort_order, icon) AS (
         ('Dashboard', '/student/dashboard', 0, 1, 'bi-speedometer2'),
         ('Study Materials', '/LMS/material-library', 2, 3, 'bi-folder2-open'),
         ('My Timetable', '/LMS/my-timetable', 2, 6, 'bi-calendar-check'),
+        ('Attendance Report', '/student/attendance-report', 2, 28, 'bi-clipboard-check'),
         ('Lesson Plan Management', '/admin/lesson-plans', 2, 7, 'bi-file-earmark-text'),
         ('My Lesson Plan', '/LMS/lesson-plan', 2, 8, 'bi-journal-text'),
         ('College Lecture Register', '/admin/lecture-register', 2, 10, 'bi-journal-bookmark'),

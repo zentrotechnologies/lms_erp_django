@@ -1,7 +1,7 @@
 from django.db import models
-from helpers.models import TrackingModel
+from helpers.models import CollegeRecord, OrganizationCatalogRecord, TrackingModel
 
-class Subject(TrackingModel):
+class Subject(OrganizationCatalogRecord):
     SUBJECT_TYPE_CHOICES = (
         ("THEORY", "Theory"),
         ("PRACTICAL", "Practical"),
@@ -41,7 +41,7 @@ class Subject(TrackingModel):
     def __str__(self):
         return f"{self.subject_code} - {self.subject_name}"
 
-class Course(TrackingModel):
+class Course(OrganizationCatalogRecord):
     COURSE_TYPE_CHOICES = (
         ("THEORY", "Theory"),
         ("PRACTICAL", "Practical"),
@@ -66,13 +66,13 @@ class Course(TrackingModel):
     semester_per_year = models.BigIntegerField(null=True, blank=True, db_index=True)
     duration = models.CharField(max_length=100, null=True, blank=True)
 
-class CourseSubjects(TrackingModel):
+class CourseSubjects(CollegeRecord):
     course_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     class_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     semester_no = models.BigIntegerField(null=True, blank=True, db_index=True)
     subject_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
-class CourseClass(TrackingModel):
+class CourseClass(CollegeRecord):
     course_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     class_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     max_enrollment = models.PositiveIntegerField(null=True, blank=True)
@@ -80,7 +80,7 @@ class CourseClass(TrackingModel):
 
 
 
-class StudentSubjectAllocation(TrackingModel):
+class StudentSubjectAllocation(CollegeRecord):
     course_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     class_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     academic_year_id = models.BigIntegerField(null=True, blank=True, db_index=True)
@@ -91,7 +91,7 @@ class StudentSubjectAllocation(TrackingModel):
 
 
 
-class StudyMaterial(TrackingModel):
+class StudyMaterial(CollegeRecord):
     VISIBILITY_CHOICES = (
         ("ALL", "All"),
         ("FACULTY", "Faculty"),
@@ -133,7 +133,7 @@ class StudyMaterial(TrackingModel):
 
 
 
-class StudyMaterialItem(TrackingModel):
+class StudyMaterialItem(CollegeRecord):
     MATERIAL_TYPE_CHOICES = (
         ("FILE", "Uploaded File"),
         ("TEXT", "Text Notes"),
@@ -199,7 +199,7 @@ class StudyMaterialItem(TrackingModel):
 
 
 
-class FacultyCourseAllocation(TrackingModel):
+class FacultyCourseAllocation(CollegeRecord):
     academic_year_id = models.BigIntegerField(db_index=True)
     faculty_id = models.CharField(max_length=255, db_index=True)
     course_id = models.BigIntegerField(db_index=True)
@@ -219,7 +219,7 @@ class FacultyCourseAllocation(TrackingModel):
 
 
 
-class LessonPlan(TrackingModel):
+class LessonPlan(CollegeRecord):
     STATUS_CHOICES = (
         ("PENDING", "PENDING"),
         ("INCOMPLETE", "INCOMPLETE"),
@@ -250,7 +250,7 @@ class LessonPlan(TrackingModel):
 
 
 
-class LessonPlanUnit(TrackingModel):
+class LessonPlanUnit(CollegeRecord):
     STATUS_CHOICES = (
             ("PENDING", "PENDING"),
             ("INCOMPLETE", "INCOMPLETE"),
@@ -278,7 +278,7 @@ class LessonPlanUnit(TrackingModel):
 
 
 
-class LessonPlanExecution(TrackingModel):
+class LessonPlanExecution(CollegeRecord):
     lesson_plan_id = models.BigIntegerField(db_index=True)
     lesson_plan_unit_id = models.BigIntegerField(db_index=True)
     lecture_entry_id = models.BigIntegerField(null=True,blank=True,db_index=True) #LectureEntry
@@ -291,3 +291,19 @@ class LessonPlanExecution(TrackingModel):
 
     completed_by = models.CharField(max_length=255, db_index=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
+
+
+class ElectronicResource(CollegeRecord):
+    CATEGORIES = (
+        ("BOOK", "Book"), ("JOURNAL", "Journal"), ("DATABASE", "Database"),
+        ("COURSE", "Online course"), ("WEBSITE", "Website"), ("OTHER", "Other"),
+    )
+
+    og_code = models.CharField(max_length=150, db_index=True)
+    title = models.CharField(max_length=255)
+    category = models.CharField(max_length=20, choices=CATEGORIES)
+    author = models.CharField(max_length=255, blank=True)
+    publisher = models.CharField(max_length=255, blank=True)
+    description = models.TextField(blank=True)
+    url = models.URLField(max_length=1000, blank=True)
+    is_published = models.BooleanField(default=True)

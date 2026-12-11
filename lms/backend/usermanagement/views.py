@@ -11,8 +11,10 @@ from .models import *
 from usermanagement.serializers import *
 from adminauth.serializers import *
 from helpers.validations import *
-from rest_framework import permissions
+from rest_framework import permissions, serializers
 from adminauth.jwt import UserAdminJWTAuthentication
+from adminauth.access_policy import PORTAL_GROUPS
+from attendance.models import LeaveTypeAllotment
 from django.contrib.auth.hashers import make_password,check_password
 from adminauth.models import *
 from adminauth.serializers import *
@@ -271,6 +273,17 @@ class UpdateDesignation(GenericAPIView):
             return _error_response(request, 'Designation not found.')
 
         role_code = request_data.get('role_code')
+        active = request_data.get("is_active")
+        if active is not None:
+            try:
+                active = serializers.BooleanField().run_validation(active)
+            except serializers.ValidationError:
+                return _error_response(request, "Select a valid designation status.")
+        if (obj.role_code or "").upper() in PORTAL_GROUPS:
+            if (role_code and role_code != obj.role_code) or active is False:
+                return _error_response(request, "This built-in permission group must stay active and keep its code.")
+        elif str(role_code or "").upper() in PORTAL_GROUPS:
+            return _error_response(request, "This code is reserved for a built-in permission group.")
         if role_code not in (None, ''):
             if Designation.objects.filter(role_code=role_code,og_code=str(request.user.og_code)).exclude(id=id).exists():
                 return _error_response(request, 'Designation with this role_code already exists.')
@@ -280,8 +293,8 @@ class UpdateDesignation(GenericAPIView):
             obj.role_name = request_data.get('role_name')
         if request_data.get('description') is not None:
             obj.description = request_data.get('description')
-        if request_data.get('is_active') is not None:
-            obj.is_active = bool(request_data.get('is_active'))
+        if active is not None:
+            obj.is_active = active
         obj.updatedBy = str(request.user.id)
         obj.updatedAt = timezone.now()
         obj.save()
@@ -313,9 +326,16 @@ class DeleteDesignation(GenericAPIView):
         if obj is None:
             return _error_response(request, 'Designation not found.')
 
-        check_mapping = UserAdmin.objects.filter(role_code=obj.role_code,og_code=str(request.user.og_code), isActive=True).first()
-        if check_mapping is not None:
-            return _error_response(request, 'This designation is mapped to a user.')
+        if (obj.role_code or "").upper() in PORTAL_GROUPS:
+            return _error_response(request, "This built-in permission group cannot be deleted.")
+        if UserAdmin._base_manager.filter(
+            Q(designation=obj.pk) | Q(role_code=obj.role_code), og_code=obj.og_code, isActive=True,
+        ).exists():
+            return _error_response(request, "Remove this designation from employees before deleting it.")
+        if Permissions.objects.filter(role_id=obj.pk, isActive=True).exists():
+            return _error_response(request, "Remove the designation's menu permissions before deleting it.")
+        if LeaveTypeAllotment._base_manager.filter(designation_id=obj.pk, og_code=obj.og_code, isActive=True).exists():
+            return _error_response(request, "Remove the designation's leave allowances before deleting it.")
 
         obj.is_active = False
         obj.save()
@@ -1189,9 +1209,15 @@ class DeleteRole(GenericAPIView):
         
         id = request_data.get('id')
         if id is not None and id !="":
-            cat_obj=UsereRole.objects.filter(id=id,isActive=True).first()
+            cat_obj = UsereRole.objects.filter(id=id, isActive=True).filter(
+                Q(og_code=request.user.og_code) | Q(og_code__isnull=True) | Q(og_code="")
+            ).first()
             if cat_obj is not None:
-                check_mapping=UserAdmin.objects.filter(role=id,isActive=True).first()
+                if not cat_obj.og_code or (cat_obj.role_code or "").upper() in PORTAL_GROUPS:
+                    return _error_response(request, "A built-in role cannot be deleted.")
+                check_mapping = UserAdmin._base_manager.filter(
+                    role_code=cat_obj.role_code, og_code=request.user.og_code, isActive=True,
+                ).first()
                 if check_mapping is not None:
                     response_={
                         "n": 0,

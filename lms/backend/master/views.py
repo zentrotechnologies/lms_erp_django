@@ -1,9 +1,11 @@
+from helpers.master_dependencies import dependency_response
 from django.shortcuts import render
 from rest_framework.generics import GenericAPIView
 from rest_framework.response import Response
 from .models import *
 from master.serializers import *
 from helpers.validations import *
+from helpers.college_scope import current_college
 from rest_framework import permissions
 from adminauth.jwt import UserAdminJWTAuthentication
 from candidate.jwt import CandidateJWTAuthentication
@@ -946,8 +948,9 @@ class AddDepartment(GenericAPIView):
         request_data, error_response = handle_request_body(request)
         if error_response:
             return error_response
-        print("request.user.role_id",request.user.role)
-        if request.user.role is not None and request.user.role not in [3,4] :
+        college = current_college()
+        roles = (2, 3, 4) if college else (3, 4)
+        if request.user.role is not None and request.user.role not in roles:
             response_={
                 "n": 0,
                 'msg':"Only College Admin Can Add Departments",
@@ -965,7 +968,7 @@ class AddDepartment(GenericAPIView):
         
         data = {
                 "og_code": str(request.user.og_code),
-                "college_id":str(request.user.id),
+                "college_id": college or str(request.user.id),
                 "department_code": request_data.get(
                     "department_code"
         ),
@@ -1278,6 +1281,9 @@ class DeleteDepartment(GenericAPIView):
         if id is not None and id !="":
             dep_obj=Department.objects.filter(id=id,isActive=True,og_code=str(request.user.og_code)).first()
             if dep_obj is not None:
+                if blocked := dependency_response(request, dep_obj):
+                    return blocked
+
                 dep_obj.isActive = False
                 dep_obj.save()
                 response_={
@@ -5524,7 +5530,7 @@ class CollegeList(GenericAPIView):
 
     def get(self, request):
         queryset = College.objects.filter(
-            isActive=True
+            isActive=True, og_code=request.user.og_code
 ).order_by("college_name")
 
         serializer = CollegeSerializer(
@@ -5555,7 +5561,7 @@ class CollegeList(GenericAPIView):
 
         college = College.objects.filter(
             id=college_id,
-            isActive=True,
+            isActive=True, og_code=request.user.og_code,
 ).first()
 
         if college is None:
@@ -5778,6 +5784,12 @@ class ChangeCollegeStatus(GenericAPIView):
 
 
 
+def lock_academic_years(org):
+    years = AcademicYear.objects.filter(og_code=org, isActive=True)
+    list(years.select_for_update().order_by("id").values_list("pk", flat=True))
+    return years
+
+
 class AddAcademicYear(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
@@ -5883,14 +5895,11 @@ class AddAcademicYear(GenericAPIView):
             })
 
         with transaction.atomic():
-            if validated.get("is_current", False):
-                AcademicYear.objects.filter(
-                    isActive=True,
-                    is_current=True,
-                    og_code=str(request.user.og_code),
-                ).update(is_current=False)
-
-            serializer.save()
+            years = lock_academic_years(request.user.og_code)
+            active = validated.get("status", True)
+            if active:
+                years.update(status=False, is_current=False)
+            serializer.save(is_current=active)
 
         return phase_one_response(request, {
             "n": 1,
@@ -5901,31 +5910,32 @@ class SetCurrentAcademicYear(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
+    @transaction.atomic
     def post(self, request):
         request_data, error_response = handle_request_body(request)
 
         if error_response:
             return error_response
 
+        org = str(request.user.og_code)
+        years = lock_academic_years(org)
         academic_year = AcademicYear.objects.filter(
             id=request_data.get("id"),
             isActive=True,
-            status=True,og_code=str(request.user.og_code),
+            og_code=org,
 ).first()
 
         if academic_year is None:
             return phase_one_response(request, {
                 "n": 0,
-                "msg": "Active academic year not found.",
+                "msg": "Academic year not found.",
                 "data": {},
             })
 
-        AcademicYear.objects.filter(
-            isActive=True,
-            is_current=True,og_code=str(request.user.og_code),
-).update(is_current=False)
+        years.exclude(pk=academic_year.pk).update(status=False, is_current=False)
 
         academic_year.is_current = True
+        academic_year.status = True
         academic_year.updatedBy = str(request.user.id)
         academic_year.updatedAt = timezone.now()
         academic_year.save()
@@ -6527,16 +6537,6 @@ class UpdateAcademicYear(GenericAPIView):
                 status=200
     )
 
-        if data['is_current']:
-            AcademicYear.objects.filter(
-                isActive=True,
-                is_current=True,og_code=str(request.user.og_code)
-    ).exclude(
-                id=academic_year_id
-    ).update(
-                is_current=False
-    )
-
         serializer = AcademicYearSerializer(
             academic_year_obj,
             data=data,
@@ -6544,7 +6544,13 @@ class UpdateAcademicYear(GenericAPIView):
 )
 
         if serializer.is_valid():
-            serializer.save()
+            with transaction.atomic():
+                years = lock_academic_years(request.user.og_code)
+                values = serializer.validated_data
+                active = values.get("status", academic_year_obj.status) or values.get("is_current", False)
+                if active:
+                    years.exclude(pk=academic_year_obj.pk).update(status=False, is_current=False)
+                serializer.save(status=active, is_current=active)
 
             response_ = {
                 "n": 1,
@@ -6683,6 +6689,9 @@ class DeleteAcademicYear(GenericAPIView):
 
 
 
+        if blocked := dependency_response(request, academic_year_obj):
+            return blocked
+
         academic_year_obj.isActive = False
         academic_year_obj.updatedBy = str(request.user.id)
         academic_year_obj.updatedAt = timezone.now()
@@ -6713,6 +6722,7 @@ class ChangeAcademicYearStatus(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
+    @transaction.atomic
     def post(self, request):
         encryped_header = ""
 
@@ -6761,6 +6771,7 @@ class ChangeAcademicYearStatus(GenericAPIView):
                 status=200
     )
 
+        years = lock_academic_years(request.user.og_code)
         academic_year_obj = AcademicYear.objects.filter(
             id=academic_year_id,
             isActive=True,og_code=str(request.user.og_code)
@@ -6835,6 +6846,10 @@ class ChangeAcademicYearStatus(GenericAPIView):
         academic_year_obj.status = (
             not academic_year_obj.status
 )
+
+        if academic_year_obj.status:
+            years.exclude(pk=academic_year_obj.pk).update(status=False, is_current=False)
+        academic_year_obj.is_current = academic_year_obj.status
 
         academic_year_obj.updatedBy = str(
             request.user.id
@@ -8186,7 +8201,7 @@ class DeleteClassGroup(GenericAPIView):
 
             return Response(response_, status=200)
 
-        class_group_obj = ClassGroup.objects.filter(            id=class_group_id,            isActive=True).first()
+        class_group_obj = ClassGroup.objects.filter(id=class_group_id, og_code=request.user.og_code, isActive=True).first()
 
         if class_group_obj is None:
             response_ = {
@@ -8200,6 +8215,9 @@ class DeleteClassGroup(GenericAPIView):
                 encdata = encrypt_data(json.dumps(data_to_serialize))
                 return Response(encdata, status=200)
             return Response(response_, status=200)
+
+        if blocked := dependency_response(request, class_group_obj):
+            return blocked
 
         class_group_obj.isActive = False
         class_group_obj.updatedBy = str(request.user.id)

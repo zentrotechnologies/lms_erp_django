@@ -21,6 +21,7 @@ from rest_framework.response import Response
 from adminauth.models import UserAdmin
 from adminauth.portal import PortalView, is_portal_admin, person_name
 
+from .leave_payments import UNPAID_LEAVE, leave_type_on
 from .models import AttendanceHoliday, FacultyAttendance, FacultySalaryRate, LeaveApplication, LeaveType
 
 
@@ -63,10 +64,27 @@ class StaffPunch(PortalView):
             employee = UserAdmin.objects.filter(pk=employee_id, og_code=user.og_code, isActive=True).first()
             if employee is None:
                 raise serializers.ValidationError({"msg": "Staff member not found."})
-        rows = FacultyAttendance.objects.filter(faculty_id=str(employee.id), isActive=True).filter(
-            attendance_org(user.og_code),
-        ).order_by("-attendance_date")[:30]
-        return Response({"n": 1, "data": [attendance_entry(row) for row in rows], "today": staff_today()})
+        rows = FacultyAttendance.objects.filter(
+            attendance_org(user.og_code), faculty_id=str(employee.id), isActive=True,
+        ).order_by("-attendance_date", "-id")
+        today = staff_today()
+        current = rows.filter(attendance_date=today).first()
+        query = request.query_params
+        supplied = [key for key in ("date", "month", "year") if query.get(key)]
+        if len(supplied) > 1:
+            raise serializers.ValidationError({"msg": "Select either a date, a month, or a year."})
+        if query.get("date"):
+            rows = rows.filter(attendance_date=serializers.DateField().run_validation(query["date"]))
+        elif query.get("month"):
+            month = serializers.DateField(input_formats=["%Y-%m"]).run_validation(query["month"])
+            rows = rows.filter(attendance_date__year=month.year, attendance_date__month=month.month)
+        elif query.get("year"):
+            year = serializers.IntegerField(min_value=1, max_value=9999).run_validation(query["year"])
+            rows = rows.filter(attendance_date__year=year)
+        else:
+            rows = rows[:30]
+        return Response({"n": 1, "data": [attendance_entry(row) for row in rows], "today": today,
+                         "today_record": attendance_entry(current) if current else None})
 
     @transaction.atomic
     def post(self, request):
@@ -119,7 +137,10 @@ ATTENDANCE_IMPORT_HEADERS = (
 
 def attendance_import_rows(upload):
     if upload.name.lower().endswith(".xlsx"):
-        workbook = load_workbook(upload, read_only=True, data_only=True)
+        try:
+            workbook = load_workbook(upload, read_only=True, data_only=True)
+        except KeyError as error:
+            raise ValueError("The workbook is missing required files.") from error
         try:
             sheet = workbook.active
             if sheet is None:
@@ -227,9 +248,9 @@ class StaffPayroll(PortalView):
         admin = require_admin(request)
         faculty_id = serializers.UUIDField().run_validation(payload.get("faculty_id"))
         month = serializers.DateField(input_formats=["%Y-%m"]).run_validation(payload.get("month")).replace(day=1)
-        faculty = UserAdmin.objects.filter(pk=faculty_id, role=5, isActive=True, og_code=admin.og_code).first()
+        faculty = UserAdmin.objects.filter(pk=faculty_id, role__in=(1, 2, 3, 4, 5), isActive=True, og_code=admin.og_code).first()
         if faculty is None:
-            raise serializers.ValidationError({"msg": "Faculty member not found."})
+            raise serializers.ValidationError({"msg": "Staff member not found."})
         return admin, faculty, month
 
     def post(self, request):
@@ -287,11 +308,12 @@ def payroll_summary(faculty, month, leave_types=None):
         if day in holidays or day.weekday() >= 5:
             status, days_paid = ("Holiday" if day in holidays else "Weekly off"), Decimal(1)
         elif leave := next((row for row in leaves if row.start_date <= day <= row.end_date), None):
-            paid = paid_by_type.get(leave.leave_type.casefold())
+            leave_type = leave_type_on(leave, day)
+            paid = False if leave_type == UNPAID_LEAVE else paid_by_type.get(leave_type.casefold())
             is_half_day = "half" in leave.day_type.casefold()
             work_credit = Decimal("0.5") if is_half_day and punch and punch.check_in and punch.check_out else Decimal(0)
             if paid is None:
-                unconfigured.add(leave.leave_type)
+                unconfigured.add(leave_type)
                 status = "Leave pay setting required"
             elif paid:
                 status, days_paid = "Paid leave", work_credit + (Decimal("0.5") if is_half_day else Decimal(1))

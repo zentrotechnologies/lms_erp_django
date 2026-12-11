@@ -1,4 +1,5 @@
 from django.conf import settings
+from helpers.college_scope import scope_authenticated_user
 from django.core.exceptions import ObjectDoesNotExist
 from rest_framework import exceptions
 from rest_framework.response import Response
@@ -53,7 +54,7 @@ class UserAdminJWTAuthentication(BaseAuthentication):
     
 
 
-            useradmin = UserAdmin.objects.get(id=user_id)
+            useradmin = UserAdmin._base_manager.get(id=user_id, isActive=True, deactivate=False)
 
             useradminTok = UserAdminToken.objects.filter(
                 authToken=token, user_id=useradmin.id, isActive=True).first()
@@ -67,6 +68,10 @@ class UserAdminJWTAuthentication(BaseAuthentication):
                      
                 }
                 raise CustomAPIException(error_msg)              
+            scope_authenticated_user(request, useradmin)
+            from .access_policy import require_workspace_role
+
+            require_workspace_role(request, useradmin)
             return (useradmin, token)
 
         except jwt.ExpiredSignatureError as ex:

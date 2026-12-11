@@ -1,3 +1,5 @@
+from .admission_password import ResetAdmissionPassword
+from .promotion import StudentPromotion
 from . import views
 from django.urls import include, path
 
@@ -37,6 +39,8 @@ urlpatterns = [
 
 
     path('add-admission',views.AddAdmission.as_view(), name='post'),
+    path('admissions/<int:application_id>/reset-password', ResetAdmissionPassword.as_view(), name='reset-admission-password'),
+    path('student-promotion', StudentPromotion.as_view(), name='student-promotion'),
     path('admission-list',views.AdmissionList.as_view(), name='post'),
     path('admission-details',views.AdmissionDetails.as_view(), name='post'),
     path('update-admission',views.UpdateAdmission.as_view(), name='post'),

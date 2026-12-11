@@ -1,4 +1,5 @@
 from .leave_cover import assigned_slot_filter, lecture_faculty
+from .models import VisitingLecture
 import uuid
 from collections import defaultdict
 from django.db import transaction
@@ -11,6 +12,8 @@ from lms.settings import *
 from django.contrib.auth.hashers import make_password,check_password
 from adminauth.jwt import *
 from adminauth.portal import is_portal_admin, person_name
+from adminauth.access_policy import department_courses, has_department_menu
+from helpers.college_scope import current_scope
 from helpers.validations import *
 from rest_framework import permissions
 from course.models import *
@@ -2587,6 +2590,9 @@ class TemplateSlotEdit(GenericAPIView):
             return respond(0, "Enter a valid timetable slot.")
         if slot is None:
             return respond(0, "Timetable slot not found.")
+        if VisitingLecture.objects.filter(og_code=org, slot_id=slot.pk, isActive=True, status="APPROVED",
+                                          lecture_date__gte=timezone.localdate()).exists():
+            return respond(0, "Cancel the approved guest lecture before changing this slot.")
 
         template = TimetableTemplate.objects.filter(pk=slot.timetable_template_id, og_code=org, isActive=True).first()
         if template is None:
@@ -3223,7 +3229,7 @@ class TemplateDetails(GenericAPIView):
             subject.id: subject
             for subject in Subject.objects.filter(
                 id__in=subject_ids,
-                isActive=True,
+                og_code=template_obj.og_code,
             )
         }
 
@@ -3242,11 +3248,22 @@ class TemplateDetails(GenericAPIView):
             for u in UserAdmin.objects.filter(id__in=faculty_ids, isActive=True, og_code=template_obj.og_code)
         }
 
+        visits = list(VisitingLecture.objects.filter(
+            og_code=template_obj.og_code, host_college_id=template_obj.college_id,
+            isActive=True, status="APPROVED", lecture_date__gte=timezone.localdate(),
+            slot_id__in=[slot.id for slot in slot_list],
+        ).order_by("lecture_date", "id"))
+        guest_names = {str(user.id): " ".join(filter(None, [user.first_name, user.last_name])) or user.name or user.username
+                       for user in UserAdmin._base_manager.filter(og_code=template_obj.og_code, pk__in={item.faculty_id for item in visits})}
+        next_guests = {}
+        for visit in visits:
+            next_guests.setdefault(visit.slot_id, {"date": visit.lecture_date.isoformat(), "name": guest_names.get(visit.faculty_id)})
+
         batch_names = dict(PracticalBatch.objects.filter(
             id__in={slot.batch_id for slot in slot_list if slot.batch_id}, og_code=template_obj.og_code,
         ).values_list("id", "name"))
         for slot in slot_list:
-            subject_obj = subject_map.get(slot.subject_id)
+            subject_obj = subject_map.get(normalize_subject_id(slot.subject_id))
             faculty_name = ""
             user = user_map.get(str(slot.faculty_id))
             if user is not None:
@@ -3267,6 +3284,7 @@ class TemplateDetails(GenericAPIView):
                 "room_number": slot.room_number,
                 "batch_id": slot.batch_id,
                 "batch_name": batch_names.get(slot.batch_id, ""),
+                "next_guest": next_guests.get(slot.id),
                 "entry_for": slot.entry_for,
                 "lecture_type": slot.lecture_type,
             })
@@ -3309,6 +3327,7 @@ class TemplateDelete(GenericAPIView):
     authentication_classes = [UserAdminJWTAuthentication]
     permission_classes = (permissions.IsAuthenticated,)
 
+    @transaction.atomic
     def post(self, request):
         encrypted_header = ""
         if 'encrypted' in request.headers.keys():
@@ -3335,10 +3354,16 @@ class TemplateDelete(GenericAPIView):
                 encdata = encrypt_data(json.dumps(data_to_serialize))
                 return Response(encdata, status=200)
             return Response(response_, status=200)
+        template_slots = TimetableSlot.objects.filter(timetable_template_id=template_obj.id, og_code=template_obj.og_code)
+        list(template_slots.select_for_update().order_by("id").values_list("id", flat=True))
+        if VisitingLecture.objects.filter(og_code=template_obj.og_code, slot_id__in=template_slots.values("pk"),
+                                          isActive=True, status="APPROVED").exists():
+            result = {"n": 0, "msg": "Cancel approved guest lectures before removing the timetable.", "data": []}
+            if encrypted_header == "1":
+                return Response(encrypt_data(json.dumps(result)))
+            return Response(result)
         if LectureEntry.objects.filter(
-            timetable_slot_id__in=TimetableSlot.objects.filter(
-                timetable_template_id=template_obj.id, og_code=template_obj.og_code
-            ).values("id"),
+            timetable_slot_id__in=template_slots.values("id"),
             isActive=True, og_code=template_obj.og_code,
         ).exists():
             result = {"n": 0, "msg": "This template has recorded lectures and cannot be removed.", "data": []}
@@ -3393,6 +3418,10 @@ class TemplateValidity(GenericAPIView):
         if template is None:
             return Response({"n": 0, "msg": "Timetable template not found."}, status=404)
         slots = TimetableSlot.objects.filter(timetable_template_id=template.id, isActive=True, og_code=template.og_code)
+        list(slots.select_for_update().order_by("id").values_list("id", flat=True))
+        guests = VisitingLecture.objects.filter(slot_id__in=slots.values("pk"), og_code=template.og_code, isActive=True, status="APPROVED")
+        if (start and guests.filter(lecture_date__lt=start).exists()) or (end and guests.filter(lecture_date__gt=end).exists()):
+            return Response({"n": 0, "msg": "The validity dates must include approved guest lectures."}, status=400)
         entries = LectureEntry.objects.filter(timetable_slot_id__in=slots.values("pk"), og_code=template.og_code, isActive=True)
         if (start and entries.filter(lecture_date__lt=start).exists()) or (end and entries.filter(lecture_date__gt=end).exists()):
             return Response({"n": 0, "msg": "The validity dates must still include all recorded lectures."}, status=400)
@@ -4250,14 +4279,18 @@ class GetStidentsListForTheLecture(GenericAPIView):
         faculty_id = str(request.user.id)
         register_entry = None
         if request_data.get("register_scope") == "college":
-            if not is_portal_admin(request.user):
+            admin = is_portal_admin(request.user)
+            if not admin and not has_department_menu(request.user, "/admin/lecture-register"):
                 return Response({"n": 0, "msg": "Administrator access required."}, status=403)
             entry_id = str(request_data.get("lecture_entry_id") or "")
             if not entry_id.isascii() or not entry_id.isdigit() or len(entry_id) > 18:
                 return self._respond(request, 0, "A lecture register record is required.")
-            register_entry = LectureEntry.objects.filter(
+            register_entries = LectureEntry.objects.filter(
                 pk=int(entry_id), lecture_status="COMPLETED", isActive=True, og_code=og_code,
-            ).first()
+            )
+            if not admin:
+                register_entries = register_entries.filter(course_id__in=department_courses(request.user))
+            register_entry = register_entries.first()
             if register_entry is None:
                 return self._respond(request, 0, "Lecture register record not found.")
             faculty_id = register_entry.faculty_id
@@ -4492,7 +4525,8 @@ class ExecutedLectureEntryList(GenericAPIView):
         if error_response:
             return error_response
         college_register = request_data.get("register_scope") == "college"
-        if college_register and not is_portal_admin(request.user):
+        admin = is_portal_admin(request.user)
+        if college_register and not admin and not has_department_menu(request.user, "/admin/lecture-register"):
             return Response({"n": 0, "msg": "Administrator access required."}, status=403)
 
         # Allow empty dropdown/date values to mean "no filter".
@@ -4537,8 +4571,11 @@ class ExecutedLectureEntryList(GenericAPIView):
         )
         if not college_register:
             lectures = lectures.filter(faculty_id=faculty_id)
-        elif "faculty_id" in filters:
-            lectures = lectures.filter(faculty_id=str(filters["faculty_id"]))
+        else:
+            if not admin:
+                lectures = lectures.filter(course_id__in=department_courses(request.user))
+            if "faculty_id" in filters:
+                lectures = lectures.filter(faculty_id=str(filters["faculty_id"]))
         for field in (
             "academic_year_id",
             "course_id",
