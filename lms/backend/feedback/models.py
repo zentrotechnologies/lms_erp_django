@@ -1,5 +1,5 @@
 from django.db import models
-from helpers.models import TrackingModel
+from helpers.models import CollegeRecord, TrackingModel
 
 
 class FeedbackCategory(TrackingModel):
@@ -55,3 +55,14 @@ class FeedbackResponse(TrackingModel):
     rating_value = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
     response_text = models.TextField(null=True, blank=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
+
+
+class StudentFeedback(CollegeRecord):
+    og_code = models.CharField(max_length=150, db_index=True)
+    student_id = models.UUIDField(db_index=True)
+    course_id = models.CharField(max_length=255, blank=True, default="")
+    academic_year_id = models.CharField(max_length=255, blank=True, default="")
+    category = models.CharField(max_length=12)
+    faculty_id = models.UUIDField(null=True, blank=True)
+    rating = models.PositiveSmallIntegerField()
+    comments = models.TextField(blank=True)

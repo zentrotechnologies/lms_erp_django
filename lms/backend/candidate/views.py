@@ -19,7 +19,7 @@ from urllib.parse import unquote
 from django.core.files.storage import default_storage
 from django.db.models import Count, Q
 from django.db import transaction
-from helpers.college_scope import current_college
+from helpers.college_scope import current_college, current_scope
 from django.utils import timezone
 from uuid import UUID
 from random import randint
@@ -2739,6 +2739,29 @@ class AddAdmission(GenericAPIView):
                 'data': {}
                 }
             return self._respond(encryped_header, response_)
+        if current_college():
+            from master.campus_masters import available_master_queryset
+            from master.models import Semester
+
+            class_record = ClassGroup.objects.filter(
+                pk=data["class_group_id"], isActive=True, og_code=request.user.og_code,
+            ).first()
+            if not class_record:
+                return self._respond(encryped_header, {"n": 0, "msg": "Select a class from this college.", "data": {}})
+            semesters = available_master_queryset(
+                Semester.objects.filter(pk__in=class_record.semester_ids, isActive=True, status=True),
+                request.user.og_code, "semester",
+            ).order_by("semester_number", "id")
+            selected_semester = data.get("semester_id")
+            if selected_semester:
+                semesters = semesters.filter(pk=selected_semester)
+            first_semester = semesters.values_list("pk", flat=True).first()
+            if not first_semester:
+                return self._respond(encryped_header, {
+                    "n": 0, "msg": "Select a semester available for this class and college.", "data": {},
+                })
+            data["semester_id"] = first_semester
+
         if data['semester_id'] is None or data['semester_id'] =='':
             class_obj=ClassGroup.objects.filter(id=data['class_group_id'],isActive=True,og_code=str(request.user.og_code)).first()
             if class_obj is not None:
@@ -3036,28 +3059,23 @@ class AdmissionList(GenericAPIView):
         student_status = request_data.get('student_status')
         submission_status = request_data.get('submission_status')
         search = request_data.get('search')
-        print("1",applications.count())
 
         if course_id not in (None, ""):
             applications = applications.filter(
                 course_id=course_id
             )
-        print("2",applications.count())
         if academic_year_id not in (None, ""):
             applications = applications.filter(
                 academic_year_id=academic_year_id
             )
-        print("3",applications.count())
         if class_group_id not in (None, ""):
             applications = applications.filter(
                 class_group_id=class_group_id
             )
-        print("4",applications.count())
         if submission_status not in (None, ""):
             applications = applications.filter(
                 submission_status=submission_status
             )
-        print("5",applications.count())
         candidate_uuid_list = []
         for candidate_id_value in applications.values_list(
             'candidate_id',
@@ -3069,17 +3087,16 @@ class AdmissionList(GenericAPIView):
                 )
             except (ValueError, TypeError):
                 continue
-        print("6",applications.count())
         candidate_query = Q(id__in=candidate_uuid_list)
 
         admin_obj = UserAdmin.objects.filter(
             id=request.user.id,
             isActive=True,og_code=str(request.user.og_code)
         ).first()
-        print("7",applications.count())
         college_id = None
         if (
-            admin_obj is not None
+            not current_scope()
+            and admin_obj is not None
             and admin_obj.college_id is not None
         ):
             college_id = str(admin_obj.college_id)
@@ -3093,12 +3110,10 @@ class AdmissionList(GenericAPIView):
             candidate_query = candidate_query & Q(
                 student_status=student_status
             )
-        print("8",applications.count())
         if admission_status not in (None, ""):
             candidate_query = candidate_query & Q(
                 admission_status=admission_status
             )
-        print("9",applications.count())
         if search not in (None, ""):
             candidate_query = candidate_query & (
                 Q(first_name__icontains=search)
@@ -3108,12 +3123,10 @@ class AdmissionList(GenericAPIView):
                 | Q(admission_number__icontains=search)
                 | Q(roll_number__icontains=search)
             )
-        print("10",applications.count())
         candidates = Candidate.objects.filter(
             candidate_query,
             isActive=True,og_code=str(request.user.og_code)
         )
-        print("11",applications.count())
         candidate_ids = [
             str(candidate_id)
             for candidate_id in candidates.values_list(
@@ -3121,12 +3134,15 @@ class AdmissionList(GenericAPIView):
                 flat=True
             )
         ]   
-        print("12",applications.count())
 
         applications = applications.filter(
             candidate_id__in=candidate_ids
         )
-        print("13",applications.count())
+        from master.models import College
+
+        college_names = {str(pk): name for pk, name in College.objects.filter(
+            og_code=request.user.og_code, isActive=True,
+        ).values_list("pk", "college_name")}
         data = []
         course_obj=Course.objects.filter(isActive=True,og_code=str(request.user.og_code))
         academic_year_obj=AcademicYear.objects.filter(isActive=True,og_code=str(request.user.og_code))
@@ -3145,6 +3161,7 @@ class AdmissionList(GenericAPIView):
 
             item = CandidateSerializer(candidate_obj).data
             item.pop('password', None)
+            item['college_name'] = college_names.get(application.college_id or candidate_obj.college_id, "")
 
             item['application_id'] = str(application.id)
             item['application_number'] = (

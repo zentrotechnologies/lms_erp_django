@@ -2,7 +2,7 @@ from django.shortcuts import render
 from rest_framework.response import Response
 from rest_framework.generics import GenericAPIView
 from .models import *
-from .portal import ADMIN_ROLES, is_portal_admin, is_teaching_staff, person_name
+from .portal import ADMIN_ROLES, is_portal_admin, is_teaching_staff, password_error, person_name
 from attendance.models import FacultySalaryRate, LeaveDesignationChange
 from attendance.staff_workspace import monthly_salary_field, save_salary_rate, staff_today
 from .navigation import available_designations, can_manage_menu_permissions, granted_menu_items
@@ -26,7 +26,7 @@ from django.db.models import OuterRef, Q, Subquery
 from candidate.models import *
 from candidate.serializers import *
 from django.db import transaction
-from helpers.college_scope import current_college
+from helpers.college_scope import current_college, current_scope
 from master.models import College, OrganizationCollegeSettings
 from course.serializers import *
 import json
@@ -1112,13 +1112,38 @@ class SearchCountry(GenericAPIView):
 # ==============================================================================================================
 # Faculty
 # ==============================================================================================================
+def college_employee_admin(request):
+    return getattr(request.user, "role", None) == 3
+
+
+def employee_records(request):
+    records = UserAdmin.objects.filter(og_code=request.user.og_code, isActive=True)
+    if not college_employee_admin(request):
+        return records
+    college = current_college() or request.user.college_id
+    return records.filter(role=5, college_id=college) if college else records.none()
+
+
+def employee_department_valid(request, data):
+    if not college_employee_admin(request) or not data.get("department_id"):
+        return True
+    try:
+        department_id = int(data["department_id"])
+    except (ValueError, TypeError):
+        return False
+    return 0 < department_id <= 2**63 - 1 and Department.objects.filter(
+        pk=department_id, og_code=request.user.og_code, isActive=True, status=True,
+        college_id=current_college() or request.user.college_id,
+    ).exists()
+
+
 def employee_salary_input(request, request_data, encrypted_header):
     amount = request_data.get("monthly_salary")
     if amount in (None, ""):
         return None, None
 
-    if not is_portal_admin(request.user):
-        message = "Administrator access is required to set monthly salary."
+    if not is_portal_admin(request.user) or college_employee_admin(request):
+        message = "Organization Admin access is required to set monthly salary."
     else:
         try:
             return monthly_salary_field().run_validation(amount), None
@@ -1197,9 +1222,20 @@ class AddFaculty(GenericAPIView):
         data['user_type'] = 5
         data['role'] = 5
         data['og_code'] = str(request.user.og_code)
-        data['college_id'] = current_college() or str(request.user.id)
+        college = current_college() or (request.user.college_id if college_employee_admin(request) else str(request.user.id))
+        if not college:
+            return Response({"n": 0, "msg": "Your account needs a college assignment."}, status=403)
+        data["college_id"] = college
+        if not employee_department_valid(request, data):
+            return Response({"n": 0, "msg": "Select a department in your own college."}, status=400)
         data['createdBy'] = str(request.user.id)
-        data['password'] = make_password('Default@123')
+        initial_password = request_data.get("new_password")
+        if initial_password and not is_portal_admin(request.user):
+            return Response({"n": 0, "msg": "Administrator access is required to set an employee password."}, status=403)
+        if initial_password and (not isinstance(initial_password, str) or not 8 <= len(initial_password) <= 128 or
+                                 password_error(initial_password, UserAdmin(**{key: data[key] for key in ("email", "first_name", "last_name")}))):
+            return Response({"n": 0, "msg": "Choose a stronger employee password of 8–128 characters."})
+        data['password'] = make_password(initial_password or 'Default@123')
         userid = request.user.id
         
         adminobj = UserAdmin.objects.filter(id=userid).first()
@@ -1225,7 +1261,7 @@ class AddFaculty(GenericAPIView):
             response_={
                         "n": 1,
                         "msg": 'Faculty added successfully',
-                        "data":serializer.data                        
+                        "data":{key: value for key, value in serializer.data.items() if key not in ("password", "token")}
                     }
             if encryped_header == "1" :
                 data_to_serialize = convert_decimals_to_float(response_)
@@ -1258,16 +1294,18 @@ class FacultyList(GenericAPIView):
         og_code = str(request.user.og_code)
         
 
-        facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type__in=[5,1,3]).order_by('-id')
+        facultyobj = employee_records(request).filter(user_type__in=(5, 1, 3)).order_by("-id")
 
-        print("facultyobj",facultyobj.count())
         
         faculty_sub_role = getattr(self, "faculty_sub_role", None) or request.GET.get("faculty_sub_role")
         if faculty_sub_role is not None and faculty_sub_role != "":
             facultyobj = facultyobj.filter(faculty_sub_role=str(faculty_sub_role).upper())
 
         
-        include_salary = request.query_params.get("include_salary") == "1" and is_portal_admin(request.user)
+        include_salary = (
+            request.query_params.get("include_salary") == "1"
+            and is_portal_admin(request.user) and not college_employee_admin(request)
+        )
         if include_salary:
             current_rate = FacultySalaryRate.objects.filter(
                 faculty_id=OuterRef("pk"), og_code=og_code, isActive=True,
@@ -1277,6 +1315,9 @@ class FacultyList(GenericAPIView):
 
         facultyser = UserAdminSerializer(facultyobj,many=True)
         faculty_data = facultyser.data
+        for record in faculty_data:
+            record.pop("password", None)
+            record.pop("token", None)
         if include_salary:
             for employee, record in zip(facultyobj, faculty_data):
                 salary = employee.current_monthly_salary
@@ -1304,7 +1345,7 @@ class FacultyList(GenericAPIView):
                 i['specialization'] = json.loads(i['specialization'])
 
             if i['name'] == '' or i['name'] is None:
-                i['name']=i['first_name']+' '+i['last_name']
+                i["name"] = " ".join(filter(None, (i["first_name"], i["last_name"]))) or i["username"] or i["email"]
 
 
         response_={
@@ -1330,13 +1371,13 @@ class FacultyList(GenericAPIView):
         
         facultyid = request_data.get('facultyid') or request_data.get('id')
         if facultyid is not None and facultyid != "":
-            facultyobj = UserAdmin.objects.filter(isActive=True,id=facultyid).first()
+            facultyobj = employee_records(request).filter(pk=facultyid).first()
             if facultyobj is not None: 
                 serializer = UserAdminSerializer(facultyobj)
                 response_={
                     "n": 1,
                     'msg':'Faculty Details Found.',
-                    'data':serializer.data
+                    'data':{key: value for key, value in serializer.data.items() if key not in ('password', 'token')}
                 }
                 if encryped_header == "1" :
                     data_to_serialize = convert_decimals_to_float(response_)
@@ -1430,7 +1471,8 @@ class UpdateFaculty(GenericAPIView):
             data['languages'] = request_data.get("languages")
             data['alternate_mobilenumber'] = request_data.get('alternate_mobilenumber') or None 
             data = apply_college_faculty_fields(data, request_data)
-            print("data",data)
+            if not employee_department_valid(request, data):
+                return Response({"n": 0, "msg": "Select a department in your own college."}, status=400)
             email_object = UserAdmin.objects.filter(isActive=True,email=data['email']).exclude(id=facultyid).first()
             if email_object is not None:
                 response_={
@@ -1461,7 +1503,7 @@ class UpdateFaculty(GenericAPIView):
                 else:
                     return Response(response_,status=200)
 
-            facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type__in=[5,1,3],id=facultyid).first()
+            facultyobj = employee_records(request).filter(user_type__in=(5, 1, 3), pk=facultyid).first()
             if facultyobj is not None: 
                 if not data.get("faculty_sub_role") and data["designation"]:
                     designation = Designation.objects.filter(
@@ -1476,11 +1518,22 @@ class UpdateFaculty(GenericAPIView):
                     response = {"n": 0, "msg": error, "data": []}
                     return Response(encrypt_data(json.dumps(response)) if encryped_header == "1" else response)
 
+                new_password = request_data.get("new_password")
+                if new_password:
+                    if not is_portal_admin(request.user):
+                        return Response({"n": 0, "msg": "Administrator access is required to reset an employee password."}, status=403)
+                    if not isinstance(new_password, str) or not 8 <= len(new_password) <= 128 or password_error(new_password, facultyobj):
+                        message = {"n": 0, "msg": "Choose a stronger employee password of 8–128 characters."}
+                        return Response(encrypt_data(json.dumps(message)) if encryped_header == "1" else message)
+                    data["password"] = make_password(new_password)
+
                 serializer = UserAdminSerializer(facultyobj,data=data,partial=True)
                 if serializer.is_valid():
                     with transaction.atomic():
                         previous_designation = UserAdmin.objects.select_for_update().get(pk=facultyobj.pk).designation
                         employee = serializer.save()
+                        if new_password:
+                            UserAdminToken.objects.filter(user_id=str(employee.pk), isActive=True).update(isActive=False)
                         if employee.designation != previous_designation:
                             LeaveDesignationChange.objects.create(
                                 employee_id=employee.pk, previous_designation_id=previous_designation,
@@ -1491,7 +1544,7 @@ class UpdateFaculty(GenericAPIView):
                     response_={
                                 "n": 1,
                                 "msg": 'Faculty updated successfully',
-                                "data":serializer.data                        
+                                "data":{key: value for key, value in serializer.data.items() if key not in ("password", "token")}
                             }
                     if encryped_header == "1" :
                         data_to_serialize = convert_decimals_to_float(response_)
@@ -1551,7 +1604,7 @@ class DeleteFaculty(GenericAPIView):
         
         facultyid =  request_data.get("facultyid")
         if facultyid is not None and facultyid !="":
-            facultyobj = UserAdmin.objects.filter(isActive=True,id=facultyid).first()
+            facultyobj = employee_records(request).filter(pk=facultyid).first()
             if facultyobj is not None:
                 facultyobj.isActive = False
                 facultyobj.save()

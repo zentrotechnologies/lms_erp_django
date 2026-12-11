@@ -173,12 +173,15 @@ def check_write(model, values, *, individual=False):
 
 
 def check_instance(instance):
+    from master.campus_masters import check_new_record_masters
+
     if not current_scope():
         return
     values = {"college_id": getattr(instance, "college_id", None)}
     if hasattr(instance, "og_code"):
         values["og_code"] = instance.og_code
     scope = current_scope()
+    check_new_record_masters(instance, scope)
     if scope.department:
         fields = {field for field in ("course_id", "course", "timetable_template_id", "faculty_id") if hasattr(instance, field)}
         check_department_write(type(instance), {field: getattr(instance, field) for field in fields}, scope)

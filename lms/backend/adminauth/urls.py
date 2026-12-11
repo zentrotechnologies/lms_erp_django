@@ -2,10 +2,15 @@ from . import views
 from . import portal
 from .dashboard import DashboardStatistics
 from .navigation import MyMenu
-from .organization_workspace import OrganizationCollegeAssignments, OrganizationWorkspace
+from .college_masters import OrganizationCollegeMasters, OrganizationMasterCatalog, SharedMasterCatalog
+from .organization_workspace import OrganizationCollegeOptions, OrganizationCollegeAssignments, OrganizationWorkspace
 from django.urls import include, path
 
 urlpatterns = [
+    path("organization/college-options", OrganizationCollegeOptions.as_view()),
+    path("organization/master-catalog", OrganizationMasterCatalog.as_view()),
+    path("shared-master-catalog", SharedMasterCatalog.as_view()),
+    path("organization/colleges/<int:college_id>/masters", OrganizationCollegeMasters.as_view()),
     path("organization/colleges", OrganizationWorkspace.as_view()),
     path("organization/colleges/<int:college_id>", OrganizationWorkspace.as_view()),
     path("organization/colleges/<int:college_id>/assignments", OrganizationCollegeAssignments.as_view()),

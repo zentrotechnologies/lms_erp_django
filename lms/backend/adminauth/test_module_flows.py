@@ -10,7 +10,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework.test import APIClient
 
-from adminauth.models import Country, MainRoles, MenuDetails, Permissions, UserAdmin
+from adminauth.models import Country, MainRoles, MenuDetails, Permissions, UserAdmin, UserAdminToken
 from attendance.models import AttendanceHoliday, CandidateAttendance, FacultyAttendance, FacultySalaryRate, LeaveApplication, LeaveDesignationChange, LeaveType, LeaveTypeAllotment
 from candidate.views import admission_capacity_error
 from candidate.models import AdmissionApplication, Candidate, CandidateToken
@@ -604,6 +604,13 @@ class ModuleFlowTests(TestCase):
             created = self.post("adminauth", "add-faculty", employee_fields)
             self.assertEqual(created["n"], 1, created.get("msg"))
             employee_id = created["data"]["id"]
+            employee = UserAdmin.objects.get(pk=employee_id)
+            previous_token = UserAdminToken.objects.create(user_id=str(employee.pk), authToken=employee.token)
+            unauthorized = self.post("adminauth", "update-faculty", {
+                **{key: value for key, value in employee_fields.items() if key != "monthly_salary"},
+                "facultyid": employee_id, "new_password": "Private-Campus!2048",
+            }, client=self.as_user(self.teacher), status=403)
+            self.assertEqual(unauthorized["n"], 0)
             past_rate = FacultySalaryRate.objects.create(
                 faculty_id=employee_id, og_code="TEST", effective_month=date(2026, 11, 1),
                 monthly_amount=Decimal("40000.00"),
@@ -618,8 +625,14 @@ class ModuleFlowTests(TestCase):
             self.assertEqual(denied["n"], 0)
             result = self.post("adminauth", "update-faculty", {
                 **employee_fields, "facultyid": employee_id, "monthly_salary": "45000.25",
+                "new_password": "Private-Campus!2048",
             })
             self.assertEqual(result["n"], 1, result.get("msg"))
+            self.assertNotIn("password", result["data"])
+            employee.refresh_from_db()
+            self.assertTrue(employee.check_password("Private-Campus!2048"))
+            previous_token.refresh_from_db()
+            self.assertFalse(previous_token.isActive)
 
         past_rate.refresh_from_db()
         self.assertEqual(past_rate.monthly_amount, Decimal("40000.00"))

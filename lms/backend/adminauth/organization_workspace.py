@@ -26,6 +26,16 @@ class CollegeFields(serializers.ModelSerializer):
         read_only_fields = ("id",)
 
 
+class OrganizationCollegeOptions(PortalView):
+    def get(self, request):
+        if not isinstance(request.user, UserAdmin) or request.user.role != 2:
+            raise PermissionDenied("Organization Admin access is required.")
+        colleges = College.objects.filter(
+            og_code=request.user.og_code, isActive=True, status=True,
+        ).order_by("college_name", "id")
+        return Response({"n": 1, "data": CollegeFields(colleges, many=True).data})
+
+
 class OrganizationWorkspace(PortalView):
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
@@ -128,15 +138,24 @@ class CollegeAdminFields(PasswordFields):
     email = serializers.EmailField(max_length=254)
 
 
+class CollegeCourseAssignmentFields(serializers.Serializer):
+    course_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1, max_value=2**31 - 1), max_length=2000,
+    )
+
+
 class OrganizationCollegeAssignments(OrganizationWorkspace):
+    def course_catalog(self):
+        return Course._base_manager.filter(og_code=self.org, isActive=True)
+
     def get(self, request, college_id):
         college = self.colleges().filter(pk=college_id).first()
         if not college:
             raise NotFound("College not found.")
         code = str(college.id)
-        courses = list(Course._base_manager.filter(og_code=self.org, isActive=True).order_by("course_name", "id").values("id", "course_name"))
+        courses = list(self.course_catalog().order_by("course_name", "id").values("id", "course_name"))
         assigned = list(CollegeCourses.objects.filter(
-            og_code=self.org, college_id=code, isActive=True,
+            og_code=self.org, college_id=code, isActive=True, course_id__in=[course["id"] for course in courses],
         ).order_by("id").values("course_id", "department_id"))
         course_departments = {row["course_id"]: row["department_id"] for row in assigned}
         admins = [
@@ -184,11 +203,16 @@ class OrganizationCollegeAssignments(OrganizationWorkspace):
                 user.set_password(values["new_password"])
                 user.save()
             return Response({"n": 1, "msg": "College Admin account created."}, status=201)
-        selected = set(serializers.ListField(child=serializers.IntegerField(min_value=1, max_value=2**63 - 1), max_length=2000)
-                       .run_validation(request.data.get("course_ids")))
-        if Course._base_manager.filter(pk__in=selected, og_code=self.org, isActive=True).count() != len(selected):
-            raise ValidationError({"msg": "Select courses from this organization's catalog."})
-        links = CollegeCourses.objects.filter(og_code=self.org, college_id=str(college.pk))
+        fields = CollegeCourseAssignmentFields(data=request.data)
+        if not fields.is_valid():
+            raise ValidationError({"msg": "Select valid courses and save the course allotment again."})
+        selected = set(fields.validated_data["course_ids"])
+        catalog = self.course_catalog()
+        if catalog.filter(pk__in=selected).count() != len(selected):
+            raise ValidationError({"msg": "One or more courses are no longer in the active catalog. Reload the college and select the courses again."})
+        links = CollegeCourses.objects.filter(
+            og_code=self.org, college_id=str(college.pk), course_id__in=catalog.values("pk"),
+        )
         links.exclude(course_id__in=selected).filter(isActive=True).update(isActive=False, department_id=None)
         existing = {item.course_id for item in links.filter(course_id__in=selected)}
         links.filter(course_id__in=selected).update(isActive=True)

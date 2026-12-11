@@ -6226,6 +6226,13 @@ class AcademicYearListByActive(GenericAPIView):
         elif str(is_active).lower() not in ("all", "none"):
             academic_year_obj = academic_year_obj.filter(isActive=True)
 
+        if str(is_active).lower() != "all":
+            from master.campus_masters import available_master_queryset
+
+            academic_year_obj = available_master_queryset(
+                academic_year_obj, request.user.og_code, "academic-year",
+            )
+
         serializer = AcademicYearSerializer(
             academic_year_obj,
             many=True
@@ -7698,6 +7705,8 @@ class DeleteSemester(GenericAPIView):
 
             return Response(response_, status=200)
 
+        if blocked := dependency_response(request, semester_obj):
+            return blocked
         semester_obj.isActive = False
         semester_obj.updatedBy = str(request.user.id)
         semester_obj.updatedAt = timezone.now()
@@ -8222,7 +8231,22 @@ class DeleteClassGroup(GenericAPIView):
         class_group_obj.isActive = False
         class_group_obj.updatedBy = str(request.user.id)
         class_group_obj.updatedAt = timezone.now()
-        class_group_obj.save()
+        from dataclasses import replace
+        from helpers.college_scope import current_scope, use_scope
+
+        scope = current_scope()
+        if scope and scope.role == 2 and scope.college is None:
+            owner = class_group_obj.college_id
+            if not owner or not College.objects.filter(
+                pk__in=[owner] if owner.isascii() and owner.isdecimal() and len(owner) <= 18 else [],
+                og_code=scope.org, isActive=True, status=True,
+            ).exists():
+                response = {"n": 0, "msg": "This class needs an active college assignment before it can be removed.", "data": {}}
+                return Response(encrypt_data(json.dumps(response)) if encryped_header == "1" else response)
+            with use_scope(replace(scope, college=owner)):
+                class_group_obj.save()
+        else:
+            class_group_obj.save()
 
         response_ = {
             "n": 1,

@@ -45,6 +45,11 @@ def is_teaching_staff(user, designation=None):
         return True
     if user.faculty_sub_role == "STAFF":
         return False
+    work_category = (user.work_category or "").strip().casefold()
+    if work_category == "teaching":
+        return True
+    if work_category == "non-teaching":
+        return False
     if designation is None and user.designation:
         designation = Designation.objects.filter(
             id=user.designation, og_code=user.og_code, is_active=True, isActive=True,

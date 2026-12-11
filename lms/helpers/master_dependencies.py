@@ -35,6 +35,7 @@ REFERENCES = {
         "course.CourseClass": "Course class mappings", "adminauth.CollegeCourses": "College course assignments",
         "schedule.ScheduleCourseMapping": "Schedule course mappings",
     }),
+    "semester": ("semester_id", COMMON_RECORDS),
     "academicyear": ("academic_year_id", {
         **COMMON_RECORDS, **ACADEMIC_RECORDS, "schedule.Schedule": "Schedules",
         "attendance.LeaveTypeAllotment": "Leave allowances",
@@ -70,6 +71,17 @@ def dependency_response(request, record):
         count = rows.count()
         if count:
             locations.append({"location": location, "count": count})
+    kind = {"academicyear": "academic-year", "semester": "semester", "classgroup": "class",
+            "department": "department"}.get(record._meta.model_name)
+    if kind:
+        mappings = apps.get_model("master", "CampusMasterAssignment").objects.filter(
+            kind=kind, local_id=record.pk, isActive=True,
+        )
+        if kind != "semester":
+            mappings = mappings.filter(og_code=record.og_code)
+        count = mappings.count()
+        if count:
+            locations.append({"location": "College Master mappings", "count": count})
     if record._meta.model_name == "department" and record.hod_faculty_id:
         locations.append({"location": "Department HOD assignment", "count": 1})
     if not locations:

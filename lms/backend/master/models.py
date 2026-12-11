@@ -24,6 +24,35 @@ class OrganizationCollegeSettings(models.Model):
     enabled = models.BooleanField(default=False)
 
 
+class SharedCampusMaster(TrackingModel):
+    og_code = models.CharField(max_length=150, db_index=True)
+    kind = models.CharField(max_length=16)
+    code = models.CharField(max_length=50)
+    name = models.CharField(max_length=150)
+    semester_ids = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("og_code", "kind", "code"), name="unique_shared_campus_master_code"),
+        ]
+
+
+class CampusMasterAssignment(TrackingModel):
+    og_code = models.CharField(max_length=150, db_index=True)
+    college_id = models.CharField(max_length=255)
+    kind = models.CharField(max_length=16)
+    shared_id = models.BigIntegerField()
+    local_id = models.BigIntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("og_code", "college_id", "kind", "local_id"), name="unique_campus_master_local_record",
+            ),
+        ]
+        indexes = [models.Index(fields=("og_code", "college_id", "kind"), name="campus_master_scope_idx")]
+
+
 class College(TrackingModel):
     college_code = models.CharField(max_length=50, unique=True)
     college_name = models.CharField(max_length=255)

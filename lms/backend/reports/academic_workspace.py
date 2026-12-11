@@ -245,7 +245,7 @@ class AcademicReport(PortalView):
         if report not in handlers:
             return Response({"msg": "Report not found."}, status=404)
         scope = current_scope()
-        if scope and report in ("admissions", "salary") and user.role != 2:
+        if scope and report == "salary" and user.role != 2:
             raise PermissionDenied("Organization Admin access is required.")
         department_report = report in ("syllabus", "attendance") and has_department_menu(user, "/lms/reports")
         personal_legacy_salary = not scope and report == "salary" and user.role == 5

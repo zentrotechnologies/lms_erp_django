@@ -33,7 +33,7 @@ from adminauth.access_policy import department_courses, department_staff, has_de
 from uuid import UUID
 from adminauth.common import convertcreationdate
 from candidate.academic_roster import academic_roster_classes
-from helpers.college_scope import current_college
+from helpers.college_scope import current_college, current_scope
 from adminauth.models import CollegeCourses
 from candidate.jwt import CandidateJWTAuthentication
 from schedule.models  import *
@@ -292,7 +292,9 @@ class CollegeCourseList(GenericAPIView):
             courselistobj = Course.objects.filter(course_status__iexact=course_status,isActive=True,og_code=str(request.user.og_code)).order_by('-createdAt')
         else:
             courselistobj = Course.objects.filter(isActive=True,og_code=str(request.user.og_code)).order_by('-createdAt')
-        if college := current_college():
+        college = current_college()
+        catalog = request_data.get("catalog") is True and is_portal_admin(request.user)
+        if college and not catalog:
             courselistobj = courselistobj.filter(pk__in=CollegeCourses.objects.filter(
                 og_code=request.user.og_code, college_id=college, isActive=True,
             ).values('course_id'))
@@ -477,33 +479,22 @@ class UpdateCourse(GenericAPIView):
         if error_response:
             return error_response
 
-        data = {}
-        courseid = request_data.get('courseid')
-        data['course_name'] = request_data.get('course_name')
-        data['department_id'] = request_data.get('department_id')
-        if data['department_id'] is None or data['department_id']=='':
-            response_={
-                        "n": 0,
-                        "msg": 'please provide department id',
-                        "data":[],
-                        }
-            if encryped_header == "1" :
-                data_to_serialize = convert_decimals_to_float(response_)
-                encdata = encrypt_data(json.dumps(data_to_serialize))
-                return Response(encdata,status=200)
-            else:
-                return Response(response_,status=200)
-        data['course_code'] = request_data.get('course_code')
-        data['duration'] = request_data.get('duration')
-        data['pricing'] = request_data.get('pricing')
-        data['description'] = request_data.get('description')
-        data['languages'] = request_data.get('languages')
-        if 'subject_list' in request_data.keys():
+        scope = current_scope()
+        manage_mappings = not scope or bool(scope.college)
+        update_classes = manage_mappings and "class_list" in request_data
+        update_subjects = manage_mappings and "subject_list" in request_data
+        courseid = request_data.get("courseid")
+        fields = ("course_name", "department_id", "course_code", "duration", "pricing", "description",
+                  "languages", "category_id", "sub_category_id")
+        data = {field: request_data[field] for field in fields if field in request_data}
+        if data.get("department_id") in (None, ""):
+            data.pop("department_id", None)
+        if update_subjects:
             subjectslist = request_data.get('subject_list')
         else:
             subjectslist = []
 
-        if 'class_list' in request_data.keys():
+        if update_classes:
             classlist = request_data.get('class_list')
         else:
             classlist = []
@@ -515,30 +506,15 @@ class UpdateCourse(GenericAPIView):
                 return Response(encrypt_data(json.dumps(response)))
             return Response(response)
 
-        data['category_id'] = request_data.get('category_id')
-        data['sub_category_id'] = request_data.get('sub_category_id')
-        semister_count=0
-        print("classlist",classlist)
-        if classlist !=[]:
-            for c in classlist:
-                if c['class_id'] != '':
-                    class_obj=ClassGroup.objects.filter(id=c['class_id'],isActive=True,og_code=str(request.user.og_code)).first()
-                    if class_obj is not None:
-                        semister_count+=len(class_obj.semester_ids)
-                    else:
-                        semister_count+=0
-                else:
-                    semister_count+=0
-
-
-
-        data['semester_count'] = semister_count
-        data['semester_per_year'] = 2
+        if update_classes and not scope:
+            classes = ClassGroup.objects.filter(pk__in=limits, isActive=True, og_code=request.user.og_code)
+            data["semester_count"] = sum(len(group.semester_ids or []) for group in classes)
+            data["semester_per_year"] = 2
 
         courseobj = Course.objects.select_for_update().filter(id=courseid,isActive=True,og_code=str(request.user.og_code),).first()
         if courseobj is not None:
-            coursecode_object = Course.objects.filter(isActive=True,course_code=data['course_code'],og_code=str(request.user.og_code)).exclude(id=int(courseid)).order_by('id')
-            if coursecode_object.exists():
+            coursecode_object = Course.objects.filter(isActive=True,course_code=data.get('course_code', courseobj.course_code),og_code=str(request.user.og_code)).exclude(id=int(courseid)).order_by('id')
+            if 'course_code' in data and coursecode_object.exists():
                 response_={
                             "n": 0,
                             "msg": 'Course Code already exists',
@@ -555,34 +531,34 @@ class UpdateCourse(GenericAPIView):
             if serializer.is_valid():
                 serializer.save()
                 courseid = serializer.data['id']
-                CourseSubjects.objects.filter(course_id=courseid,isActive=True,og_code=str(request.user.og_code)).update(isActive=False)
-                if subjectslist != []:
-                    for m in subjectslist:
-                        if m['subject_id'] != '':
-                            subjectexist = CourseSubjects.objects.filter(course_id=courseid,subject_id=m['subject_id'], semester_no=m['semester_no'], class_id=m.get('class_id'), og_code=str(request.user.og_code)).first()
-                            if subjectexist is None:
-                                CourseSubjects.objects.create(course_id=courseid,subject_id=m['subject_id'], semester_no=m['semester_no'], class_id=m.get('class_id'), og_code=str(request.user.og_code))
-                            else:
-                                subjectexist.isActive=True
-                                subjectexist.save()
+                if update_subjects:
+                    CourseSubjects.objects.filter(course_id=courseid,isActive=True,og_code=str(request.user.og_code)).update(isActive=False)
+                    if subjectslist != []:
+                        for m in subjectslist:
+                            if m['subject_id'] != '':
+                                subjectexist = CourseSubjects.objects.filter(course_id=courseid,subject_id=m['subject_id'], semester_no=m['semester_no'], class_id=m.get('class_id'), og_code=str(request.user.og_code)).first()
+                                if subjectexist is None:
+                                    CourseSubjects.objects.create(course_id=courseid,subject_id=m['subject_id'], semester_no=m['semester_no'], class_id=m.get('class_id'), og_code=str(request.user.og_code))
+                                else:
+                                    subjectexist.isActive=True
+                                    subjectexist.save()
 
 
-                CourseClass.objects.filter(course_id=courseid,isActive=True,og_code=str(request.user.og_code)).update(isActive=False)
-                if classlist !=[]:
-                    for c in classlist:
-                        if c['class_id'] != '':
-                            classexist = CourseClass.objects.filter(course_id=courseid,class_id=c['class_id'],og_code=str(request.user.og_code)).first()
-                            if classexist is None:
-                                print("1")
-                                CourseClass.objects.create(course_id=courseid, class_id=c['class_id'], og_code=str(request.user.og_code),
-                                                           max_enrollment=limits[int(c['class_id'])])
-                            else:
-                                print("2",classexist)
+                if update_classes:
+                    CourseClass.objects.filter(course_id=courseid,isActive=True,og_code=str(request.user.og_code)).update(isActive=False)
+                    if classlist !=[]:
+                        for c in classlist:
+                            if c['class_id'] != '':
+                                classexist = CourseClass.objects.filter(course_id=courseid,class_id=c['class_id'],og_code=str(request.user.og_code)).first()
+                                if classexist is None:
+                                    CourseClass.objects.create(course_id=courseid, class_id=c['class_id'], og_code=str(request.user.og_code),
+                                                               max_enrollment=limits[int(c['class_id'])])
+                                else:
 
-                                if "max_enrollment" in c:
-                                    classexist.max_enrollment = limits[int(c["class_id"])]
-                                classexist.isActive=True
-                                classexist.save()
+                                    if "max_enrollment" in c:
+                                        classexist.max_enrollment = limits[int(c["class_id"])]
+                                    classexist.isActive=True
+                                    classexist.save()
 
 
 
@@ -601,10 +577,10 @@ class UpdateCourse(GenericAPIView):
                 else:
                     return Response(response_,status=200)
             else:
-                print("error",serializer.errors)
+                field, errors = next(iter(serializer.errors.items()))
                 response_={
                             "n": 0,
-                            "msg": 'Course not deleted',
+                            "msg": f"{field}: {errors[0]}",
                             "data":[]
                         }
                 if encryped_header == "1" :
@@ -958,6 +934,14 @@ class CollegeSubjectFilterList(GenericAPIView):
         subject_type = request_data.get("subject_type")
         status = request_data.get("status")
         search = request_data.get("search")
+        if college := current_college():
+            assigned_courses = CollegeCourses.objects.filter(
+                college_id=college, og_code=request.user.og_code, isActive=True,
+            ).values("course_id")
+            mapped_subjects = CourseSubjects.objects.filter(
+                course_id__in=assigned_courses, og_code=request.user.og_code, isActive=True,
+            ).values("subject_id")
+            subjectlistobj = subjectlistobj.filter(pk__in=mapped_subjects)
 
 
         if subject_type not in (None, ""):
@@ -1022,6 +1006,9 @@ class CollegeSubjectList(GenericAPIView):
             status=True,
             og_code=str(request.user.og_code)
         ).order_by("subject_name")
+
+        if request_data.get("catalog") is True and is_portal_admin(request.user):
+            subjectlistobj = Subject.objects.filter(isActive=True, og_code=request.user.og_code).order_by("subject_name")
 
         subject_type = request_data.get("subject_type")
 
@@ -1605,9 +1592,12 @@ class GetClassSemesters(GenericAPIView):
             else:
                 return Response(response_,status=200)
 
-        print("classobj.semester_ids",classobj.semester_ids)
-        semester_objs=Semester.objects.filter(id__in=classobj.semester_ids,isActive=True)
-        print("semester_objs",semester_objs)
+        from master.campus_masters import available_master_queryset
+
+        semester_objs = available_master_queryset(
+            Semester.objects.filter(id__in=classobj.semester_ids, isActive=True),
+            request.user.og_code, "semester",
+        )
         serializer=SemesterSerializer(semester_objs,many=True)
 
         response_={
@@ -2936,23 +2926,20 @@ class GetDepartmentStaffList(GenericAPIView):
         if error_response:
             return error_response
 
-        
-        if request.user.role==3:
-            facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type=5,college_id=str(request.user.id)).order_by('-id')
-        else:
-            facultyobj = UserAdmin.objects.filter(isActive=True,og_code=og_code,user_type=5).order_by('-id')
-        
+        facultyobj = UserAdmin.objects.filter(isActive=True, og_code=og_code).filter(
+            Q(role=5) | Q(role__isnull=True, user_type=5)
+        )
+        if request.user.role == 3:
+            college_id = current_college() or request.user.college_id or str(request.user.pk)
+            facultyobj = facultyobj.filter(college_id=college_id)
+
         faculty_sub_role = getattr(self, "faculty_sub_role", None) or request_data.get("faculty_sub_role")
         if faculty_sub_role is not None and faculty_sub_role != "":
             facultyobj = facultyobj.filter(faculty_sub_role=str(faculty_sub_role).upper())
 
-        print("request.POST",request.data)
-        department_id =  request_data.get("department_id")
-        if department_id is not None and department_id != "":
+        department_id = request_data.get("department_id")
+        if department_id not in (None, ""):
             facultyobj = facultyobj.filter(department_id=department_id)
-            print("department_id",department_id,facultyobj)
-
-
 
         academic_year_id = request_data.get("academic_year_id")
         allocation_count = Value(0, output_field=IntegerField())

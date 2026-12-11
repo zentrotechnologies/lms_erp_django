@@ -75,4 +75,8 @@ class StaffLectureReport(PortalView):
                 **{field.removesuffix("_id"): labels[field].get(getattr(plan, field), "") for field in scope_models},
                 **counts,
             })
-        return Response({**paginator.get_paginated_response(result), "faculty": faculty_options, "options": options})
+        current_year = AcademicYear.objects.filter(
+            og_code=org, isActive=True, status=True, is_current=True,
+        ).values("id", "academic_year_name").first()
+        return Response({**paginator.get_paginated_response(result), "faculty": faculty_options,
+                         "options": options, "current_year": current_year})

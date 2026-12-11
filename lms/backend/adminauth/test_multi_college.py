@@ -7,8 +7,8 @@ from rest_framework.test import APIClient
 from adminauth.models import CollegeCourses, MenuDetails, Permissions, UserAdmin, UserAdminToken
 from attendance.models import CandidateAttendance, LeaveType, LeaveTypeAllotment
 from candidate.models import Candidate
-from course.models import Course, CourseSubjects, StudentSubjectAllocation, Subject
-from master.models import AcademicYear, ClassGroup, College, Department, OrganizationCollegeSettings, Semester
+from course.models import Course, CourseClass, CourseSubjects, StudentSubjectAllocation, Subject
+from master.models import AcademicYear, CampusMasterAssignment, ClassGroup, College, Department, OrganizationCollegeSettings, Semester
 from schedule.models import LectureEntry, TimetableSlot, TimetableTemplate, VisitingLecture
 from usermanagement.models import Designation
 
@@ -115,16 +115,17 @@ class MultiCollegeTests(TestCase):
         college = self.client_for(self.home_admin)
         response = college.get("/api/adminauth/my-menu")
         visible = {item["menu_path"] for item in response.data["data"]}
-        self.assertFalse(set(paths[:3]) & visible)
+        self.assertNotIn(paths[0], visible)
+        self.assertTrue(set(paths[1:3]).issubset(visible))
         self.assertIn(paths[-1], visible)
         for path in (
-            "/api/candidate/admission-list", "/api/adminauth/add-faculty", "/api/master/delete-department",
+            "/api/candidate/admission-list", "/api/master/delete-department",
             "/api/usermanagement/delete-designation", "/api/course/update-subject",
         ):
             with self.subTest(path=path):
                 self.assertEqual(college.post(path, {}, format="json").status_code, 403)
         self.assertEqual(college.get("/api/reports/academic/salary").status_code, 403)
-        self.assertEqual(college.get("/api/reports/academic/admissions").status_code, 403)
+        self.assertEqual(college.get("/api/reports/academic/admissions").status_code, 200)
         self.assertEqual(college.get("/api/reports/academic/syllabus").status_code, 200)
         self.assertEqual(college.get("/api/course/electronic-resources").status_code, 200)
 
@@ -148,6 +149,16 @@ class MultiCollegeTests(TestCase):
         Department.objects.filter(pk=wrong_department.pk).update(hod_faculty_id=None)
         self.assertEqual(client.post(path, payload, format="json").status_code, 200)
         course = Course.objects.create(og_code="MC", course_name="Shared course")
+        home_path = f"/api/adminauth/organization/colleges/{self.home.pk}/assignments"
+        self.assertEqual(client.post(home_path, {"course_ids": [course.pk]}, format="json").status_code, 200)
+        host_options = client.get(path).data["data"]
+        self.assertIn(course.pk, [item["id"] for item in host_options["courses"]])
+        self.assertNotIn(course.pk, host_options["assigned"])
+        org_at_host = self.client_for(self.org, self.host)
+        catalog = org_at_host.post("/api/course/college-course-list", {"catalog": True}, format="json")
+        self.assertIn(course.pk, [item["id"] for item in catalog.data["data"]])
+        host_courses = self.client_for(self.host_admin).post("/api/course/college-course-list", {}, format="json")
+        self.assertNotIn(course.pk, [item["id"] for item in host_courses.data["data"]])
         local_department = Department.objects.create(
             og_code="MC", college_id=str(self.host.pk), department_name="Host department",
         )
@@ -156,10 +167,187 @@ class MultiCollegeTests(TestCase):
         self.assertEqual(client.post(path, {"course_ids": [course.pk]}, format="json").status_code, 200)
         self.assertEqual(client.post(path, {**assignment, "department_id": wrong_department.pk}, format="json").status_code, 400)
         self.assertEqual(client.post(path, assignment, format="json").status_code, 200)
+        self.assertEqual(client.get(home_path).data["data"]["assigned"], [course.pk])
         self.assertEqual(CollegeCourses.objects.get(course_id=course.pk, college_id=str(self.host.pk)).department_id,
                          local_department.pk)
         self.guest.refresh_from_db()
         self.assertEqual(self.guest.college_id, str(self.host.pk))
+
+    def test_admission_options_after_mapping_an_existing_course_to_a_new_college(self):
+        org_group = Designation.objects.get(role_code="ORG_ADMIN_PORTAL", og_code="MC")
+        menu = MenuDetails.objects.create(menu_name="College Master", menu_path="/organization/colleges")
+        Permissions.objects.create(role_id=org_group.pk, menu_id=menu.pk)
+        org = self.client_for(self.org)
+        assignments = f"/api/adminauth/organization/colleges/{self.host.pk}/assignments"
+        mappings = f"/api/adminauth/organization/colleges/{self.host.pk}/masters"
+        catalog = "/api/adminauth/organization/master-catalog"
+        headers = {"HTTP_X_COLLEGE_ID": str(self.host.pk)}
+        course = Course.objects.create(og_code="MC", course_name="Shared computing")
+        obsolete = Course.objects.create(og_code="MC", course_name="Retired course", isActive=False)
+        retired_link = CollegeCourses.objects.create(
+            og_code="MC", college_id=str(self.host.pk), course_id=obsolete.pk,
+        )
+        CollegeCourses.objects.create(og_code="MC", college_id=str(self.home.pk), course_id=course.pk)
+        semester = Semester.objects.create(semester_number=1, semester_name="Semester I")
+        home_class = ClassGroup.objects.create(
+            og_code="MC", college_id=str(self.home.pk), class_name="First Year", semester_ids=[semester.pk],
+        )
+        ClassGroup.objects.create(og_code="OTHER", college_id=str(self.external.pk), class_name="Foreign class")
+        CourseClass.objects.create(
+            og_code="MC", college_id=str(self.home.pk), course_id=course.pk, class_id=home_class.pk,
+        )
+
+        self.assertEqual(org.get(assignments).data["data"]["assigned"], [])
+        invalid = org.post(assignments, {"course_ids": [None]}, format="json")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("Select valid courses", str(invalid.data["msg"]))
+        missing = org.post("/api/course/college-course-list", {}, format="json", **headers)
+        self.assertEqual(missing.data["data"], [])
+        saved = org.post(assignments, {"course_ids": [course.pk]}, format="json")
+        self.assertEqual(saved.status_code, 200, saved.data)
+        retired_link.refresh_from_db()
+        self.assertTrue(retired_link.isActive)
+
+        existing = org.get(catalog).data["existing_classes"]
+        self.assertEqual([item["id"] for item in existing], [home_class.pk])
+        shared = org.post(catalog, {
+            "kind": "class", "name": "First Year", "code": "FY", "semester_ids": [semester.pk],
+        }, format="json")
+        self.assertEqual(shared.status_code, 201, shared.data)
+        self.assertEqual(org.post(mappings, {"kind": "semester", "shared_id": semester.pk}, format="json").status_code, 200)
+        linked = org.post(mappings, {
+            "kind": "class", "shared_id": shared.data["data"]["id"], "course_id": course.pk, "confirmed": True,
+        }, format="json")
+        self.assertEqual(linked.status_code, 200, linked.data)
+        new_class_id = linked.data["data"]["local_id"]
+        self.assertNotEqual(home_class.pk, new_class_id)
+        courses = org.post("/api/course/college-course-list", {}, format="json", **headers)
+        self.assertEqual([row["id"] for row in courses.data["data"]], [course.pk])
+        classes = org.post("/api/course/get-course-classes", {"course_id": course.pk}, format="json", **headers)
+        self.assertEqual([row["id"] for row in classes.data["data"]], [new_class_id])
+        semesters = org.post("/api/course/get-class-semesters", {"class_id": new_class_id}, format="json", **headers)
+        self.assertEqual([row["id"] for row in semesters.data["data"]], [semester.pk])
+        self.assertTrue(CourseClass.objects.filter(class_id=home_class.pk, isActive=True).exists())
+
+    def test_shared_masters_are_reviewed_and_preserve_local_ids(self):
+        org_group = Designation.objects.get(role_code="ORG_ADMIN_PORTAL", og_code="MC")
+        menu = MenuDetails.objects.create(menu_name="College Master", menu_path="/organization/colleges")
+        Permissions.objects.create(role_id=org_group.pk, menu_id=menu.pk)
+        org = self.client_for(self.org)
+        college_admin = self.client_for(self.home_admin)
+        catalog = "/api/adminauth/organization/master-catalog"
+        mapping = f"/api/adminauth/organization/colleges/{self.home.pk}/masters"
+        semester = Semester.objects.create(semester_number=1, semester_name="Semester I")
+        actual = ClassGroup.objects.create(og_code="MC", college_id=str(self.home.pk), class_name="First Year",
+                                           division="A", semester_ids=[semester.pk])
+        other = ClassGroup.objects.create(og_code="MC", college_id=str(self.host.pk), class_name="First Year",
+                                          division="A", semester_ids=[semester.pk])
+        term = org.post(catalog, {"kind": "class", "name": "First Year", "code": "FY", "semester_ids": [semester.pk]}, format="json")
+        self.assertEqual(term.status_code, 201, term.data)
+        shared_id = term.data["data"]["id"]
+        self.assertEqual(college_admin.get("/api/adminauth/shared-master-catalog").data["data"]["class"][0]["id"], shared_id)
+        self.assertEqual(college_admin.post(catalog, {}, format="json").status_code, 403)
+        self.assertEqual(college_admin.post(mapping, {}, format="json").status_code, 403)
+        pending = org.get(mapping).data["data"]
+        self.assertEqual([row["id"] for row in pending["local"]["class"]], [actual.pk])
+        self.assertEqual(pending["assignments"], [])
+        data = {"kind": "class", "shared_id": shared_id, "local_id": actual.pk}
+        self.assertEqual(org.post(mapping, data, format="json").status_code, 400)
+        foreign = org.post(mapping, {**data, "local_id": other.pk, "confirmed": True}, format="json")
+        self.assertEqual(foreign.status_code, 400)
+        saved = org.post(mapping, {**data, "confirmed": True}, format="json")
+        self.assertEqual(saved.data["data"]["local_id"], actual.pk)
+        actual.refresh_from_db()
+        self.assertEqual((actual.class_name, actual.division), ("First Year", "A"))
+        self.assertEqual(ClassGroup.objects.count(), 2)
+        self.assertEqual(CampusMasterAssignment.objects.get(kind="class", isActive=True).local_id, actual.pk)
+        course = Course.objects.create(og_code="MC", course_name="Example")
+        CollegeCourses.objects.create(og_code="MC", college_id=str(self.home.pk), course_id=course.pk)
+        created = org.post(mapping, {
+            **data, "local_id": None, "division": "B", "capacity": 48, "course_id": course.pk, "confirmed": True,
+        }, format="json")
+        self.assertEqual(created.status_code, 200, created.data)
+        local = ClassGroup.objects.get(pk=created.data["data"]["local_id"])
+        self.assertEqual((local.division, local.capacity), ("B", 48))
+        self.assertEqual(CourseClass.objects.get(class_id=local.pk, course_id=course.pk).max_enrollment, 48)
+        self.assertEqual(org.delete(f"{mapping}?kind=class&local_id={actual.pk}").status_code, 200)
+        self.assertTrue(ClassGroup.objects.filter(pk=actual.pk, isActive=True).exists())
+
+        first = AcademicYear.objects.create(og_code="MC", academic_year_name="Current year", is_current=True)
+        earlier = AcademicYear.objects.create(og_code="MC", academic_year_name="Previous year")
+        self.assertEqual(org.post(mapping, {"kind": "academic-year", "shared_id": first.pk}, format="json").status_code, 200)
+        years = college_admin.post("/api/master/academic-year-list", {"is_active": "active"}, format="json")
+        self.assertEqual([row["id"] for row in years.data["data"]], [first.pk])
+        history = college_admin.post("/api/master/academic-year-list", {"is_active": "all"}, format="json")
+        self.assertIn(earlier.pk, [row["id"] for row in history.data["data"]])
+        self.assertEqual(org.post(mapping, {"kind": "semester", "shared_id": semester.pk}, format="json").status_code, 200)
+        selected = {"HTTP_X_COLLEGE_ID": str(self.home.pk)}
+        classes = org.post("/api/course/get-course-classes", {"course_id": course.pk}, format="json", **selected)
+        self.assertEqual([row["id"] for row in classes.data["data"]], [local.pk])
+        semester_options = org.post("/api/course/get-class-semesters", {"class_id": local.pk}, format="json", **selected)
+        self.assertEqual([row["id"] for row in semester_options.data["data"]], [semester.pk])
+
+        department = Department.objects.create(og_code="MC", college_id=str(self.home.pk), department_name="Science")
+        shared_department = org.post(catalog, {"kind": "department", "name": "Science", "code": "SCI"}, format="json")
+        self.assertEqual(shared_department.status_code, 201, shared_department.data)
+        linked = org.post(mapping, {
+            "kind": "department", "shared_id": shared_department.data["data"]["id"],
+            "local_id": department.pk, "confirmed": True,
+        }, format="json")
+        self.assertEqual(linked.data["data"]["local_id"], department.pk)
+        self.assertEqual(Department.objects.count(), 1)
+
+    def test_college_admin_manages_own_employees_and_keeps_salary_org_only(self):
+        client = self.client_for(self.home_admin)
+        employees = client.get("/api/adminauth/faculty-list?include_salary=1")
+        self.assertEqual([row["id"] for row in employees.data["data"]], [str(self.guest.pk)])
+        self.assertNotIn("monthly_salary", employees.data["data"][0])
+        staff = self.client_for(self.guest)
+        self.assertEqual(staff.get("/api/adminauth/faculty-list").status_code, 403)
+        payload = {"first_name": "New", "last_name": "Employee", "email": "new-employee@example.test",
+                   "mobilenumber": "9876543210", "employee_code": "EMP-1", "languages": []}
+        created = client.post("/api/adminauth/add-faculty", payload, format="json")
+        self.assertEqual(created.data["n"], 1, created.data)
+        employee = UserAdmin.objects.get(pk=created.data["data"]["id"])
+        self.assertEqual((employee.role, employee.college_id), (5, str(self.home.pk)))
+        update = client.post("/api/adminauth/update-faculty", {
+            **payload, "facultyid": str(employee.pk), "last_name": "Updated",
+        }, format="json")
+        self.assertEqual(update.data["n"], 1, update.data)
+        self.assertEqual(client.post("/api/adminauth/update-faculty", {
+            **payload, "facultyid": str(employee.pk), "monthly_salary": "50000",
+        }, format="json").data["n"], 0)
+        for protected in (self.foreign, self.host_teacher, self.home_admin):
+            result = client.post("/api/adminauth/delete-faculty", {"facultyid": str(protected.pk)}, format="json")
+            self.assertEqual(result.data["n"], 0)
+        deleted = client.post("/api/adminauth/delete-faculty", {"facultyid": str(employee.pk)}, format="json")
+        self.assertEqual(deleted.data["n"], 1, deleted.data)
+        employee.refresh_from_db()
+        self.assertFalse(employee.isActive)
+
+    def test_org_updates_shared_course_and_removes_unused_class_from_all_colleges(self):
+        course = Course.objects.create(og_code="MC", course_name="Computing", course_code="CS")
+        group = ClassGroup.objects.create(og_code="MC", college_id=str(self.home.pk), class_name="First Year")
+        unused = ClassGroup.objects.create(og_code="MC", college_id=str(self.host.pk), class_name="Unused")
+        link = CourseClass.objects.create(og_code="MC", college_id=str(self.home.pk), course_id=course.pk, class_id=group.pk)
+        client = self.client_for(self.org)
+        result = client.post("/api/course/update-course", {
+            "courseid": course.pk, "course_name": "Computer Science", "class_list": [], "subject_list": [],
+        }, format="json")
+        self.assertEqual(result.data["n"], 1, result.data)
+        course.refresh_from_db()
+        link.refresh_from_db()
+        self.assertEqual((course.course_name, course.course_code), ("Computer Science", "CS"))
+        self.assertTrue(link.isActive)
+        endpoint = "/api/master/delete-classgroup"
+        blocked = client.post(endpoint, {"id": group.pk}, format="json")
+        self.assertIn("Course class mappings", blocked.data["msg"])
+        self.assertEqual(self.client_for(self.host_admin).post(endpoint, {"id": unused.pk}, format="json").status_code, 403)
+        deleted = client.post(endpoint, {"id": unused.pk}, format="json")
+        self.assertEqual(deleted.data["n"], 1, deleted.data)
+        unused.refresh_from_db()
+        self.assertFalse(unused.isActive)
+        self.assertEqual(unused.college_id, str(self.host.pk))
 
     def test_master_deletion_explains_references_in_another_college(self):
         subject = Subject.objects.create(og_code="MC", subject_name="Algorithms")
@@ -179,6 +367,32 @@ class MultiCollegeTests(TestCase):
         reserved = client.post("/api/usermanagement/delete-designation", {"id": group.pk}, format="json")
         self.assertEqual(reserved.data["n"], 0)
         self.assertIn("built-in", reserved.data["msg"])
+
+    def test_college_admin_sees_department_faculty_in_course_allocation(self):
+        department = Department.objects.create(
+            og_code="MC", college_id=str(self.home.pk), department_name="Computing",
+        )
+        other_department = Department.objects.create(
+            og_code="MC", college_id=str(self.home.pk), department_name="Science",
+        )
+        faculty = self.user("computing-teacher", 5, self.home)
+        faculty.department_id = department.pk
+        faculty.save(update_fields=["department_id"])
+        UserAdmin.objects.filter(pk=self.guest.pk).update(department_id=other_department.pk)
+        UserAdmin.objects.filter(pk=self.host_teacher.pk).update(department_id=department.pk)
+        UserAdmin.objects.filter(pk=self.home_admin.pk).update(department_id=department.pk)
+        client = self.client_for(self.home_admin)
+
+        employees = client.get("/api/adminauth/faculty-list")
+        self.assertIn(str(faculty.pk), [row["id"] for row in employees.data["data"]])
+        route = "/api/course/get-department-staff-list?page_size=10"
+        filtered = client.post(route, {"department_id": department.pk}, format="json")
+        self.assertEqual(filtered.status_code, 200, filtered.data)
+        self.assertEqual(filtered.data["count"], 1)
+        self.assertEqual([row["id"] for row in filtered.data["data"]], [str(faculty.pk)])
+        UserAdmin.objects.filter(pk=faculty.pk).update(user_type=None)
+        all_staff = client.post(route, {}, format="json")
+        self.assertEqual({row["id"] for row in all_staff.data["data"]}, {str(faculty.pk), str(self.guest.pk)})
 
     def test_hod_permissions_and_timetable_are_department_scoped(self):
         computing = Department.objects.create(og_code="MC", college_id=str(self.home.pk), department_name="Computing")
@@ -252,6 +466,11 @@ class MultiCollegeTests(TestCase):
         home = self.client_for(self.home_admin)
         guest = self.client_for(self.guest)
         org = self.client_for(self.org)
+        UserAdmin.objects.filter(pk=self.guest.pk).update(faculty_sub_role=None, work_category="Teaching")
+        roster = host.get(path).data["data"]
+        self.assertEqual(roster["colleges"], [{"id": str(self.host.pk), "name": self.host.college_name}])
+        self.assertIn(str(self.guest.pk), {row["id"] for row in roster["faculty"]})
+        self.assertNotIn(str(self.foreign.pk), {row["id"] for row in roster["faculty"]})
         self.assertEqual(home.post(path, request, format="json").status_code, 403)
         self.assertEqual(host.post(path, {**request, "faculty_id": str(self.foreign.pk)}, format="json").status_code, 400)
         home_template = TimetableTemplate.objects.create(

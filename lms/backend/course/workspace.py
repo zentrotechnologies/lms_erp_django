@@ -92,7 +92,10 @@ class StudyMaterialLibrary(PortalView):
             "published": material.is_published, "visibility": material.visibility,
             "items": items_by_material.get(material.id, []),
         } for material in page]
-        return Response({**paginator.get_paginated_response(result), "options": options})
+        current_year = AcademicYear.objects.filter(
+            og_code=request.user.og_code, isActive=True, status=True, is_current=True,
+        ).values("id", "academic_year_name").first() if options else None
+        return Response({**paginator.get_paginated_response(result), "options": options, "current_year": current_year})
 
 
 class DownloadStudyMaterial(PortalView):

@@ -1,6 +1,6 @@
 from rest_framework.response import Response
 
-from adminauth.access_policy import HOD_MENUS, department_head, organization_menu
+from adminauth.access_policy import HOD_MENUS, college_admin_master_or_employee, department_head, organization_menu
 from helpers.college_scope import current_scope
 
 from adminauth.models import MenuDetails, Permissions, UserAdmin
@@ -56,10 +56,15 @@ def granted_menu_items(user):
     if multi_college and role != 2:
         grants = {
             menu_id for menu_id in grants if menu_id in by_id
-            and not organization_menu(by_id[menu_id].menu_path)
+            and (not organization_menu(by_id[menu_id].menu_path) or
+                 role == 3 and college_admin_master_or_employee(by_id[menu_id].menu_path))
             and (role == 3 or (by_id[menu_id].menu_path or "").strip().lower().rstrip("/") not in HOD_MENUS
                  or hod)
         }
+    grants = {
+        menu_id for menu_id in grants
+        if menu_id in by_id and (by_id[menu_id].menu_path or "").strip().lower().rstrip("/") != "/lms/course-management"
+    }
     visible = set()
     for menu_id in grants:
         chain = set()

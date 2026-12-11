@@ -12,13 +12,15 @@ PORTAL_GROUPS = frozenset({
     "FACULTY_PORTAL", "HOD_PORTAL", "STUDENT_PORTAL",
 })
 ORG_MENUS = frozenset({
-    "/admin/student-admission", "/lms/course-management", "/organization/colleges",
+    "/admin/student-admission", "/organization/colleges",
 })
 ORG_USER_APIS = frozenset({
     "add-admin", "add-oraganisation", "add-college", "update-college", "delete-college",
-    "add-faculty", "faculty-list", "update-faculty", "delete-faculty", "user-details",
-    "delete-user-documents", "user-upload-docs", "user-upload-documents", "delete-document",
+    "user-details", "delete-user-documents", "user-upload-docs", "user-upload-documents", "delete-document",
 })
+EMPLOYEE_APIS = frozenset({"add-faculty", "faculty-list", "update-faculty", "delete-faculty"})
+COLLEGE_ADMIN_MENUS = frozenset({"/user-management/employee-list", "/user-management/employeelist"})
+
 ADMISSION_APIS = frozenset({
     "add-admission", "update-admission", "delete-admission", "admission-list",
     "admission-details", "admissions", "student-promotion",
@@ -62,31 +64,48 @@ def organization_menu(path):
     )
 
 
+def college_admin_master_or_employee(path):
+    path = (path or "").strip().lower().rstrip("/")
+    return path.startswith("/masters/") or path in COLLEGE_ADMIN_MENUS
+
+
 def menu_available_to_designation(path, code):
     path = (path or "").strip().lower().rstrip("/")
+    if path == "/lms/course-management":
+        return False
     if code == "HOD_PORTAL":
         return path in HOD_MENUS
     if organization_menu(path):
-        return code == "ORG_ADMIN_PORTAL"
+        return code == "ORG_ADMIN_PORTAL" or (
+            code == "COLLEGE_ADMIN_PORTAL" and college_admin_master_or_employee(path)
+        )
     return bool(path)
 
 
 def require_workspace_role(request, user):
     scope = current_scope()
-    if not scope or user.role == ORG_ADMIN:
+    if user.role == ORG_ADMIN:
         return
     parts = request.path_info.strip("/").lower().split("/")
     if len(parts) < 3 or parts[0] != "api":
         return
     _, module, endpoint, *detail = parts
+    master_changes = (
+        module == "course" and endpoint in COURSE_MASTER_APIS
+        or module == "master" and endpoint.startswith(("add-", "update-", "delete-", "change-", "set-"))
+    )
+    if master_changes and (scope or user.role == COLLEGE_ADMIN):
+        raise PermissionDenied("Organization Admin access is required to change masters.")
+    if not scope:
+        return
     restricted = (
         module == "usermanagement" and endpoint not in ("designations", "designation-list", "parent-login", "parent-logout")
-        or module == "adminauth" and endpoint in ORG_USER_APIS
+        or module == "adminauth" and (
+            endpoint in ORG_USER_APIS or endpoint in EMPLOYEE_APIS and user.role != COLLEGE_ADMIN
+        )
         or module == "candidate" and endpoint in ADMISSION_APIS
-        or module == "course" and endpoint in COURSE_MASTER_APIS
-        or module == "master" and endpoint.startswith(("add-", "update-", "delete-", "change-", "set-"))
         or module == "attendance" and endpoint == "staff-payroll"
-        or module == "reports" and endpoint == "academic" and detail in (["salary"], ["admissions"])
+        or module == "reports" and endpoint == "academic" and detail == ["salary"]
         or module == "enrollments"
     )
     if restricted:
