@@ -56,3 +56,18 @@ class FAQTicket(TrackingModel):
     tags = models.CharField(max_length=255, null=True, blank=True)
     attachment = models.FileField(upload_to="media/activity/attachment/", blank=True, null=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
+
+# Keep confidential complaints out of the general support ticket and FAQ feeds.
+class Complaint(models.Model):
+    og_code = models.CharField(max_length=150, db_index=True)
+    college_id = models.CharField(max_length=255, null=True)
+    author_id = models.UUIDField()
+    author_kind = models.CharField(max_length=12)
+    author_name = models.CharField(max_length=255)
+    category = models.CharField(max_length=40)
+    subject = models.CharField(max_length=160)
+    description = models.TextField()
+    status = models.CharField(max_length=20, default="Open")
+    created = models.DateTimeField(auto_now_add=True)
+    updated = models.DateTimeField(auto_now=True)
+    history = models.JSONField(default=list)

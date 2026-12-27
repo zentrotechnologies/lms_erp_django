@@ -97,9 +97,10 @@ class MultiCollegeTests(TestCase):
             og_code="MC", academic_year_name="Current year",
             start_date=today - timedelta(days=30), end_date=today + timedelta(days=30),
         )
+        LeaveType.objects.create(og_code="MC", leave_type_name="Paid Leave", is_paid=False)
         leave = teacher.post("/api/attendance/apply-leave", {
             "start_date": today.isoformat(), "end_date": today.isoformat(), "reason": "Personal work",
-            "leave_allocations": [{"leave_type": "Unpaid (salary deduction)", "days": 1}],
+            "leave_type": "Paid Leave",
         }, format="json")
         self.assertEqual(leave.data["n"], 1, leave.data)
 

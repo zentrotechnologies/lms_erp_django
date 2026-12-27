@@ -3,7 +3,10 @@ from django.urls import path,include
 from .import views as v
 
 
+from .complaints import ComplaintBox
+
 urlpatterns = [
+    path("complaints", ComplaintBox.as_view()),
 
     path('add-ticket',v.AddTicket.as_view(),name='add-ticket'),
     path('delete-ticket',v.DeleteTicket.as_view(),name='delete-ticket'),

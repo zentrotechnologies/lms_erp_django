@@ -3,7 +3,10 @@ from django.urls import path,include
 from .import views as v
 
 
+from .online import OnlineExams
+
 urlpatterns = [
+    path("online", OnlineExams.as_view()),
     path('find-number-of-exam-question',v.FindNumberOfExamQuestion.as_view(),name='post'),
     path('add-exam-set',v.AddExamSet.as_view(),name='post'),
     path('view-exam-questioin-set',v.ViewExamQuestionSet.as_view(),name='post'),

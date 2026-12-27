@@ -5,7 +5,7 @@ from adminauth.access_policy import HOD_MENUS, college_admin_master_or_employee,
 from helpers.college_scope import current_scope
 
 from adminauth.models import MenuDetails, Permissions, UserAdmin
-from adminauth.portal import PortalView, is_portal_admin
+from adminauth.portal import PortalView, is_portal_admin, is_teaching_staff
 from adminauth.serializers import MenuDetailsSerializer
 from candidate.models import Candidate
 from usermanagement.models import Designation
@@ -67,6 +67,10 @@ def granted_menu_items(user):
         menu_id for menu_id in grants
         if menu_id in by_id and (by_id[menu_id].menu_path or "").strip().lower().rstrip("/") != "/lms/course-management"
     }
+    if role not in (3, 6):
+        grants = {pk for pk in grants if by_id[pk].menu_path != "/my-links/complaint-box"}
+    if role == 5 and not is_teaching_staff(user):
+        grants = {pk for pk in grants if by_id[pk].menu_path != "/lms/online-exams"}
     if is_org_hr(user):
         grants = {pk for pk in grants if (by_id[pk].menu_path or "").strip().lower().rstrip("/") in {
             "/dashboard", "/admin/leave-management", "/my-links/profile", "/my-links/change-password",

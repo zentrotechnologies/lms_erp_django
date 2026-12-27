@@ -86,8 +86,11 @@ def leave_balances(employee, year, exclude_leave=None):
     as_of = min(max(today, year.start_date), year.end_date)
     used = casual_usage(history(employee, july(as_of), as_of, exclude_leave))
     spent = sum(value for day, value in used.items() if july(as_of) <= day <= as_of)
-    for key, label in (("casual", "Casual Leave"), ("medical", "Medical Leave"), ("deduct", "Paid Leave")):
-        kind = next((item for item in types.values() if policy(item.leave_type_name) == key), None)
+    for kind in types.values():
+        label = kind.leave_type_name
+        key = policy(label)
+        if not key:
+            continue
         allowed = earned(as_of) if key == "casual" else (1 if key == "medical" else 0)
         carried = 0
         planned = 0
@@ -98,7 +101,7 @@ def leave_balances(employee, year, exclude_leave=None):
             planned = spent - prior
         if key == "medical":
             planned = int(bool(policy_error(employee, label, as_of, as_of, 3, exclude_leave)))
-        results.append(dict(leave_type_id=kind.id if kind else None, leave_type=kind.leave_type_name if kind else label,
+        results.append(dict(leave_type_id=kind.id, leave_type=label,
                             units="requests" if key == "medical" else "days", is_paid=key != "deduct",
                             allowed=allowed, planned=planned, opening_balance=0, carried_forward=carried,
                             available=max(0, allowed + carried - planned), academic_year_id=year.pk))

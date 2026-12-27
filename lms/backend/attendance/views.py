@@ -18,7 +18,6 @@ from uuid import UUID, uuid4
 from decimal import Decimal, InvalidOperation
 from django.db.models import Case, CharField, Exists, OuterRef, Value, When
 from django.db.models.functions import Cast
-from .leave_payments import UNPAID_LEAVE
 from .policy import payment_plan, policy
 from course.models import FacultyCourseAllocation
 from .leave_notifications import notify_leave_office, leave_notice, notify_cover_assigned, notify_leave_reviewers
@@ -361,13 +360,12 @@ def _build_leave_allocations(employee, data, start, end, day_type, existing):
     if not isinstance(raw, list) or len(raw) != 1 or not isinstance(raw[0], dict):
         return None, "Select exactly one leave type."
     name = str(raw[0].get("leave_type") or "").strip()
+    kind = LeaveType.objects.filter(leave_type_name__iexact=name, og_code=employee.og_code, isActive=True).first()
+    if not kind:
+        return None, "Select an active leave type from the Leave Type Master."
+    name = kind.leave_type_name
     if policy(name):
         kind = name
-    else:
-        kind = LeaveType.objects.filter(leave_type_name__iexact=name, og_code=employee.og_code, isActive=True).first()
-        if not kind:
-            return None, "Select a valid leave type."
-        name = kind.leave_type_name
     error = validate_leave_balance(employee, kind, start, end, day_type, existing.pk if existing else None)
     if error:
         return None, error

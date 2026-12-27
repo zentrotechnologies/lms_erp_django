@@ -2,7 +2,15 @@ from django.db import models
 from helpers.models import TrackingModel
 
 
+class LegacyExamManager(models.Manager):
+    def get_queryset(self):
+        return super().get_queryset().exclude(exam_type="ONLINE_MCQ")
+
+
 class ExamSet(TrackingModel):
+    # Legacy endpoints have a different candidate submission and grading contract.
+    objects = LegacyExamManager()
+    all_sets = models.Manager()
     name = models.CharField(max_length=255)
     course = models.BigIntegerField(null=True, db_index=True)
     time_to_solve = models.PositiveIntegerField(default=0)
@@ -150,3 +158,25 @@ class MockExamCandidateResultAnswer(TrackingModel):
     correct_answer_option = models.BigIntegerField(null=True, blank=True)
     marks = models.DecimalField(max_digits=8, decimal_places=2, default=0)
     og_code = models.CharField(max_length=150, null=True, blank=True)
+
+
+class OnlineExam(models.Model):
+    paper = models.OneToOneField(ExamSet, on_delete=models.PROTECT)
+    subject_id = models.BigIntegerField()
+    opens = models.DateTimeField()
+    closes = models.DateTimeField()
+    # Freeze prompts, marks and keys at publication, independent of later question bank edits.
+    questions = models.JSONField()
+
+
+class OnlineAttempt(models.Model):
+    exam = models.ForeignKey(OnlineExam, on_delete=models.PROTECT, related_name="attempts")
+    student_id = models.UUIDField()
+    started = models.DateTimeField()
+    deadline = models.DateTimeField()
+    submitted = models.DateTimeField(null=True)
+    answers = models.JSONField(default=dict)
+    score = models.DecimalField(max_digits=8, decimal_places=2, null=True)
+
+    class Meta:
+        unique_together = (("exam", "student_id"),)

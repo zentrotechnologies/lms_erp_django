@@ -693,6 +693,7 @@ class ModuleFlowTests(TestCase):
         self.assertEqual(self.post("adminauth", "login", other, client=APIClient())["n"], 0)
         hr = UserAdmin.objects.get(pk=created["data"]["id"])
         viewer = self.as_user(hr)
+        LeaveType.objects.create(og_code="TEST", leave_type_name="Casual Leave", is_paid=True)
         self.teacher.college_id = hr.college_id
         self.teacher.save(update_fields=["college_id"])
         leave = self.post("attendance", "apply-leave", {"leave_type": "Casual Leave", "reason": "Personal",
@@ -914,7 +915,23 @@ class ModuleFlowTests(TestCase):
         self.assertEqual(saved["n"], 1, saved)
         self.assertEqual(LectureEntry.objects.get(timetable_slot_id=slot_id).faculty_id, str(substitute.id))
 
+    def test_leave_choices_require_active_master_records(self):
+        teacher = self.as_user(self.teacher)
+        LeaveType.objects.create(og_code="TEST", leave_type_name="Paid Leave", is_paid=False)
+        LeaveType.objects.create(og_code="TEST", leave_type_name="Medical Leave", isActive=False)
+        LeaveType.objects.create(og_code="OTHER", leave_type_name="Casual Leave")
+        types = self.post("attendance", "leave-type-list", client=teacher)["data"]
+        self.assertEqual([item["leave_type_name"] for item in types], ["Paid Leave"])
+        balances = self.post("attendance", "my-leave-balance", {"academic_year_id": self.year.id}, client=teacher)
+        self.assertEqual([row["leave_type"] for row in balances["data"]], ["Paid Leave"])
+        for name in ("Unpaid (salary deduction)", "Medical Leave", "Casual Leave"):
+            result = self.post("attendance", "apply-leave", {"leave_type": name, "reason": "Personal",
+                "start_date": "2026-08-10", "end_date": "2026-08-12"}, client=teacher)
+            self.assertEqual(result["n"], 0)
+            self.assertIn("Leave Type Master", result["msg"])
+
     def test_medical_once_per_july_year_and_office_mail(self):
+        LeaveType.objects.create(og_code="TEST", leave_type_name="Medical Leave", is_paid=True)
         hr = Designation.objects.create(role_code="HR", role_name="HR", og_code="TEST")
         officer = UserAdmin.objects.create_user(email="hr@example.test", designation=hr.pk, role=5, og_code="TEST")
         def apply(start, end):
@@ -929,6 +946,8 @@ class ModuleFlowTests(TestCase):
         self.assertEqual(apply("2026-07-01", "2026-07-03")["n"], 1)
 
     def test_casual_accrual_and_deductions(self):
+        LeaveType.objects.create(og_code="TEST", leave_type_name="Casual Leave", is_paid=True)
+        LeaveType.objects.create(og_code="TEST", leave_type_name="Paid Leave", is_paid=True)
         def approve(start, end, paid, kind="Casual Leave"):
             result = self.post("attendance", "apply-leave", {"leave_type": kind, "start_date": start,
                 "end_date": end, "reason": "Personal"}, client=self.as_user(self.teacher))
@@ -1106,11 +1125,12 @@ class ModuleFlowTests(TestCase):
         self.assertEqual(student.get(detail).status_code, 404)
 
     def test_admin_can_submit_own_leave_and_export_staff_salary(self):
+        LeaveType.objects.create(og_code="TEST", leave_type_name="Paid Leave", is_paid=False)
         from decimal import Decimal
         from attendance.models import FacultySalaryRate
         result = self.post("attendance", "apply-leave", {
             "start_date": "2026-12-10", "end_date": "2026-12-10", "reason": "Personal work",
-            "leave_allocations": [{"leave_type": "Unpaid (salary deduction)", "days": 1}],
+            "leave_type": "Paid Leave",
         })
         self.assertEqual(result["n"], 1, result)
         self.assertEqual(result["data"]["applicant_type"], "admin")
