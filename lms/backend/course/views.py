@@ -5,6 +5,7 @@ import json
 from rest_framework.response import Response
 from rest_framework.generics import GenericAPIView
 from .models import *
+from .workspace import notify_material_published
 from adminauth.models import *
 from adminauth.serializers import *
 from master.models import *
@@ -1484,6 +1485,8 @@ class UploadStudyMaterial(LectureStudyMaterialContext):
                         material_text=values["material_text"] if kind == "TEXT" else "",
                         material_link=values["material_link"] if kind == "LINK" else "",
                     )
+                if material.is_published:
+                    notify_material_published(material)
         except Exception:
             for storage, name in stored_files:
                 storage.delete(name)
@@ -1892,10 +1895,11 @@ class GetFacultySubjectsByAcademicYearCourseClassSemester(GenericAPIView):
                 )
                 staff_covers = covers_for_day(request.user.og_code, selected_date).filter(adjacent_faculty_id=faculty_id)
                 covered = TimetableSlot.objects.filter(
-                    pk__in=staff_covers.values("slot_id"), timetable_template_id__in=templates.values("id"),
-                    og_code=request.user.og_code, isActive=True,
-                ).values_list("subject_id", flat=True)
-                faculty_subject_ids += [int(subject) for subject in covered if str(subject).isdigit()]
+                    timetable_template_id__in=templates.values("id"), og_code=request.user.og_code, isActive=True,
+                )
+                faculty_subject_ids += list(staff_covers.filter(
+                    slot_id__in=covered.values("pk"), subject_id__isnull=False,
+                ).values_list("subject_id", flat=True))
         subjects_objs=Subject.objects.filter(id__in=faculty_subject_ids,isActive=True,og_code=request.user.og_code)
         serializer=SubjectSerializer(subjects_objs,many=True)
 
@@ -3322,17 +3326,7 @@ class GetLessonPlanUnitsForTheDay(GenericAPIView):
 
         og_code = str(request.user.og_code)
         owner = str(request.user.id)
-        slot_id = request_data.get("timetable_slot_id")
-        if str(slot_id).isdigit():
-            try:
-                lecture_day = datetime.strptime(str(date), "%Y-%m-%d").date()
-            except ValueError:
-                return Response({"n": 0, "msg": "Select a valid lecture date.", "data": []})
-            covered = covers_for_day(og_code, lecture_day).filter(
-                slot_id=slot_id, adjacent_faculty_id=owner,
-            ).first()
-            if covered:
-                owner = covered.primary_faculty_id
+        # Substitutes use their own plan for the chosen subject.
         lesson_plan_obj = LessonPlan.objects.filter(
             prepared_by=owner, academic_year_id=academic_year_id, course_id=course_id,
             class_id=class_id, semester_id=semester_id, subject_id=subject_id, isActive=True, og_code=og_code,

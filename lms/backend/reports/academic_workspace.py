@@ -19,7 +19,7 @@ from helpers.college_scope import CollegeScope, current_scope, use_scope
 
 from adminauth.models import UserAdmin
 from adminauth.portal import PortalView, is_portal_admin, person_name
-from attendance.models import AttendanceHoliday, FacultyAttendance, LeaveApplication
+from attendance.models import CandidateAttendance, AttendanceHoliday, FacultyAttendance, LeaveApplication
 from attendance.staff_workspace import ATTENDANCE_IMPORT_HEADERS, STAFF_TIME_ZONE, attendance_org, payroll_summary, staff_today
 from candidate.models import AdmissionApplication, Candidate
 from course.models import Course, LessonPlan, LessonPlanUnit, LessonPlanExecution, Subject
@@ -102,10 +102,57 @@ def admissions_report(user, query):
     return "Admissions Report", headers, rows, ""
 
 
+def student_report(user, query):
+    filters = {k: str(v) for k, v in scope_filters(query, "class_id").items()}
+    records = CandidateAttendance.objects.filter(
+        Q(updatedAt__isnull=False) | Q(absent=False), og_code=user.og_code, isActive=True, **filters,
+    )
+    if not is_portal_admin(user):
+        allowed = department_courses(user).values_list("pk", flat=True)
+        records = records.filter(course_id__in=[str(pk) for pk in allowed])
+    if query.get("subject"):
+        matches = Subject.objects.filter(og_code=user.og_code, subject_name__icontains=query["subject"])
+        records = records.filter(subject_id__in=[str(pk) for pk in matches.values_list("id", flat=True)])
+    keys = ["academic_year_id", "course_id", "class_id", "semester_id"]
+    by_subject = query.get("group") != "class"
+    if by_subject:
+        keys.append("subject_id")
+    keys.append("candidate_id")
+    grouped = list(records.values(*keys).annotate(total=Count("id"), present=Count("id", filter=Q(absent=False))).order_by(*keys))
+    ids = set()
+    for row in grouped:
+        try:
+            ids.add(UUID(str(row["candidate_id"])))
+        except ValueError:
+            continue
+    students = {str(c.pk): c for c in Candidate.objects.filter(og_code=user.og_code, pk__in=ids, isActive=True)}
+    courses, classes, years = ({str(k): v for k, v in lookup.items()} for lookup in course_labels(user.og_code))
+    semesters = {str(k): v for k, v in Semester.objects.values_list("pk", "semester_name")}
+    subjects = {str(k): v for k, v in Subject.objects.filter(og_code=user.og_code).values_list("pk", "subject_name")}
+    headers = ["Academic year", "Course", "Class", "Semester"] + (["Subject"] if by_subject else [])
+    headers += ["Roll number", "Student", "Lectures", "Present", "Absent", "Attendance %"]
+    rows = []
+    for row in grouped:
+        student = students.get(row["candidate_id"])
+        if not student:
+            continue
+        total, present = row["total"], row["present"]
+        labels = [years.get(row["academic_year_id"]), courses.get(row["course_id"]),
+                  classes.get(row["class_id"]), semesters.get(row["semester_id"])]
+        if by_subject:
+            labels.append(subjects.get(row["subject_id"]))
+        rows.append(labels + [student.roll_number, person_name(student), total, present, total - present,
+                              round(100 * present / total, 2)])
+    return "Student Attendance", headers, rows, "Includes marked lectures only."
+
+
 def syllabus_report(user, query):
     plans = LessonPlan.objects.filter(
         og_code=user.og_code, isActive=True, **scope_filters(query, "class_id"),
     )
+    if query.get("subject"):
+        plans = plans.filter(subject_id__in=Subject.objects.filter(
+            og_code=user.og_code, subject_name__icontains=query["subject"]).values("id"))
     if not is_portal_admin(user):
         staff = UserAdmin.objects.filter(og_code=user.og_code, department_id=user.department_id, role=5, isActive=True) if user.department_id else UserAdmin.objects.none()
         plans = plans.filter(prepared_by__in=[str(member) for member in staff.values_list("pk", flat=True)])
@@ -240,14 +287,14 @@ class AcademicReport(PortalView):
         if not isinstance(user, UserAdmin):
             raise PermissionDenied()
         admin = is_portal_admin(user)
-        handlers = {"admissions": admissions_report, "syllabus": syllabus_report,
+        handlers = {"admissions": admissions_report, "syllabus": syllabus_report, "students": student_report,
                     "attendance": attendance_report, "salary": salary_slip}
         if report not in handlers:
             return Response({"msg": "Report not found."}, status=404)
         scope = current_scope()
         if scope and report == "salary" and user.role != 2:
             raise PermissionDenied("Organization Admin access is required.")
-        department_report = report in ("syllabus", "attendance") and has_department_menu(user, "/lms/reports")
+        department_report = report in ("syllabus", "attendance", "students") and has_department_menu(user, "/lms/reports")
         personal_legacy_salary = not scope and report == "salary" and user.role == 5
         if not admin and not (department_report or personal_legacy_salary):
             raise PermissionDenied()

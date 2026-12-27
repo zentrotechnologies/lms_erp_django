@@ -183,6 +183,9 @@ class AddDesignation(GenericAPIView):
     permission_classes = (permissions.IsAuthenticated,)
 
     def post(self, request):
+        from adminauth.portal import is_portal_admin
+        if not is_portal_admin(request.user):
+            return _error_response(request, "Administrator access is required to manage designations.")
         encryped_header = _encrypted_header(request)
         request_data, error_response = handle_request_body(request)
         if error_response:
@@ -259,6 +262,9 @@ class UpdateDesignation(GenericAPIView):
     permission_classes = (permissions.IsAuthenticated,)
 
     def post(self, request):
+        from adminauth.portal import is_portal_admin
+        if not is_portal_admin(request.user):
+            return _error_response(request, "Administrator access is required to manage designations.")
         encryped_header = _encrypted_header(request)
         request_data, error_response = handle_request_body(request)
         if error_response:
@@ -313,6 +319,9 @@ class DeleteDesignation(GenericAPIView):
     permission_classes = (permissions.IsAuthenticated,)
 
     def post(self, request):
+        from adminauth.portal import is_portal_admin
+        if not is_portal_admin(request.user):
+            return _error_response(request, "Administrator access is required to manage designations.")
         encryped_header = _encrypted_header(request)
         request_data, error_response = handle_request_body(request)
         if error_response:

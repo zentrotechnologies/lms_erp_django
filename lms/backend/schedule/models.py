@@ -142,3 +142,11 @@ class VisitingLecture(TrackingModel):
             condition=models.Q(isActive=True, status__in=("PENDING_HOME", "PENDING_FACULTY", "APPROVED", "CONDUCTED")),
             name="unique_open_visiting_lecture",
         )]
+
+
+class BatchTeacher(models.Model):
+    slot = models.ForeignKey(TimetableSlot, on_delete=models.CASCADE, related_name="additional_teachers")
+    faculty_id = models.CharField(max_length=255, db_index=True)
+
+    class Meta:
+        unique_together = (("slot", "faculty_id"),)

@@ -62,7 +62,8 @@ def scope_authenticated_user(request, user):
 
     role = 6 if user._meta.model_name == "candidate" else user.role
     selection = request.headers.get(COLLEGE_HEADER)
-    if role == 2:
+    from adminauth.hr import is_org_hr
+    if role == 2 or (role == 5 and is_org_hr(user)):
         college = selection
     else:
         college = str(user.college_id or "")
@@ -176,6 +177,12 @@ def check_instance(instance):
     from master.campus_masters import check_new_record_masters
 
     if not current_scope():
+        return
+    if instance._meta.label_lower == "adminauth.useradmin" and instance.role_code == "ORG_HR":
+        scope = current_scope()
+        if (scope.role != 2 or instance.og_code != scope.org or instance.role != 5
+                or instance.college_id or instance.department_id):
+            raise PermissionDenied("Only Organization Admin can manage organization HR accounts.")
         return
     values = {"college_id": getattr(instance, "college_id", None)}
     if hasattr(instance, "og_code"):

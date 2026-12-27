@@ -27,6 +27,7 @@ from candidate.models import *
 from candidate.serializers import *
 from django.db import transaction
 from helpers.college_scope import current_college, current_scope
+from .hr import ORG_HR, is_org_hr, organization_hr_request
 from master.models import College, OrganizationCollegeSettings
 from course.serializers import *
 import json
@@ -74,6 +75,10 @@ def apply_college_faculty_fields(data, request_data, default_sub_role=None):
     return data
 
 def faculty_role_error(data, org, employee=None):
+    from .hr import hr_designations
+    designation = data.get("designation", getattr(employee, "designation", None))
+    if designation and hr_designations(org).filter(pk=designation).exists():
+        data["faculty_sub_role"] = "STAFF"
     role = data.get("faculty_sub_role", getattr(employee, "faculty_sub_role", None))
     if role not in (None, "", "TEACHER", "HOD", "STAFF"):
         return "Select a valid faculty role."
@@ -200,6 +205,8 @@ class UserLogin(GenericAPIView):
                 return Response(response_,status=200)
 
 
+        from .hr import is_hr
+        hr_login = request_data.get("account_type") == "HR"
         role_obj=MainRoles.objects.filter(id=role).first()
         if role_obj is None:
             response_={
@@ -227,9 +234,9 @@ class UserLogin(GenericAPIView):
             ).filter(Q(username=username) | Q(email=username))[:2])
             user_object = users[0] if len(users) == 1 else None
 
-        if user_object is None:
+        if user_object is None or (hr_login and (role_obj.id != 5 or not is_hr(user_object))):
             response_={
-                "n": 0,                    
+                "n": 0,
                 "msg": 'User not found',
                 "data":[],                  
             }
@@ -275,6 +282,8 @@ class UserLogin(GenericAPIView):
                 else:
                     user_data = user_ser.data
                     user_data.pop("password", None)
+                    user_data['is_hr'] = is_hr(user_object)
+                    user_data['organization_hr'] = is_org_hr(user_object)
                     user_data['is_teaching'] = is_teaching_staff(user_object)
                     user_data['multi_college'] = OrganizationCollegeSettings.objects.filter(pk=user_object.og_code, enabled=True).exists()
                     if user_data['multi_college'] and user_object.college_id and user_object.college_id.isascii() and user_object.college_id.isdecimal():
@@ -1116,6 +1125,11 @@ def college_employee_admin(request):
     return getattr(request.user, "role", None) == 3
 
 
+def employee_types():
+    # Older imports can omit user_type even when the employee role is set.
+    return Q(user_type__in=(5, 1, 3)) | Q(role__in=(3, 5))
+
+
 def employee_records(request):
     records = UserAdmin.objects.filter(og_code=request.user.og_code, isActive=True)
     if not college_employee_admin(request):
@@ -1125,7 +1139,7 @@ def employee_records(request):
 
 
 def employee_department_valid(request, data):
-    if not college_employee_admin(request) or not data.get("department_id"):
+    if not (college_employee_admin(request) or current_college()) or not data.get("department_id"):
         return True
     try:
         department_id = int(data["department_id"])
@@ -1168,6 +1182,9 @@ class AddFaculty(GenericAPIView):
         request_data, error_response = handle_request_body(request)
         if error_response:
             return error_response
+        org_hr = organization_hr_request(request, request_data)
+        if current_scope() and not current_college() and not org_hr:
+            return Response({"n": 0, "msg": "Select the employee’s college in Employee List before saving."}, status=400)
         salary, salary_error = employee_salary_input(request, request_data, encryped_header)
         if salary_error is not None:
             return salary_error
@@ -1226,10 +1243,16 @@ class AddFaculty(GenericAPIView):
         if not college:
             return Response({"n": 0, "msg": "Your account needs a college assignment."}, status=403)
         data["college_id"] = college
+        if org_hr:
+            data.update(role_code=ORG_HR, college_id=None, department_id=None, faculty_sub_role="STAFF")
         if not employee_department_valid(request, data):
             return Response({"n": 0, "msg": "Select a department in your own college."}, status=400)
         data['createdBy'] = str(request.user.id)
         initial_password = request_data.get("new_password")
+        from .hr import hr_designations
+        if data.get("designation") and hr_designations(request.user.og_code).filter(pk=data["designation"]).exists():
+            if not initial_password:
+                return Response({"n": 0, "msg": "Set an initial password for the HR account."})
         if initial_password and not is_portal_admin(request.user):
             return Response({"n": 0, "msg": "Administrator access is required to set an employee password."}, status=403)
         if initial_password and (not isinstance(initial_password, str) or not 8 <= len(initial_password) <= 128 or
@@ -1294,7 +1317,9 @@ class FacultyList(GenericAPIView):
         og_code = str(request.user.og_code)
         
 
-        facultyobj = employee_records(request).filter(user_type__in=(5, 1, 3)).order_by("-id")
+        facultyobj = employee_records(request).filter(employee_types()).order_by("-id")
+        if current_college():
+            facultyobj = facultyobj.filter(college_id=current_college())
 
         
         faculty_sub_role = getattr(self, "faculty_sub_role", None) or request.GET.get("faculty_sub_role")
@@ -1317,6 +1342,7 @@ class FacultyList(GenericAPIView):
         faculty_data = facultyser.data
         for record in faculty_data:
             record.pop("password", None)
+            record["organization_hr"] = record.get("role_code") == ORG_HR
             record.pop("token", None)
         if include_salary:
             for employee, record in zip(facultyobj, faculty_data):
@@ -1328,18 +1354,19 @@ class FacultyList(GenericAPIView):
             for employee in faculty_data:
                 employee[f"{field}_name"] = names.get(employee[field], "")
 
+        colleges = {str(pk): name for pk, name in College.objects.filter(
+            og_code=og_code, isActive=True,
+        ).values_list("pk", "college_name")}
+        departments = dict(Department.objects.filter(
+            og_code=og_code, pk__in={row["department_id"] for row in faculty_data if row["department_id"]},
+        ).values_list("pk", "department_name"))
+        designations = dict(Designation.objects.filter(
+            og_code=og_code, pk__in={row["designation"] for row in faculty_data if row["designation"]},
+        ).values_list("pk", "role_name"))
         for i in faculty_data:
-            department_object = Department.objects.filter(id=i['department_id']).first()
-            if department_object is not None:
-                i['department_name'] = department_object.department_name
-            else:
-                i['department_name'] = ""
-
-            designation_object = Designation.objects.filter(id=i['designation']).first()
-            if designation_object is not None:
-                i['designation_name'] = designation_object.role_name
-            else:
-                i['designation_name'] = ""
+            i["college_name"] = colleges.get(str(i["college_id"]))
+            i["department_name"] = departments.get(i["department_id"], "")
+            i["designation_name"] = designations.get(i["designation"], "")
 
             if i['specialization'] != "" and i['specialization'] is not None:
                 i['specialization'] = json.loads(i['specialization'])
@@ -1422,6 +1449,9 @@ class UpdateFaculty(GenericAPIView):
         request_data, error_response = handle_request_body(request)
         if error_response:
             return error_response
+        org_hr = organization_hr_request(request, request_data)
+        if current_scope() and not current_college() and not org_hr:
+            return Response({"n": 0, "msg": "Select the employee’s college in Employee List before saving."}, status=400)
         salary, salary_error = employee_salary_input(request, request_data, encryped_header)
         if salary_error is not None:
             return salary_error
@@ -1471,6 +1501,8 @@ class UpdateFaculty(GenericAPIView):
             data['languages'] = request_data.get("languages")
             data['alternate_mobilenumber'] = request_data.get('alternate_mobilenumber') or None 
             data = apply_college_faculty_fields(data, request_data)
+            if org_hr:
+                data.update(role_code=ORG_HR, college_id=None, department_id=None, faculty_sub_role="STAFF")
             if not employee_department_valid(request, data):
                 return Response({"n": 0, "msg": "Select a department in your own college."}, status=400)
             email_object = UserAdmin.objects.filter(isActive=True,email=data['email']).exclude(id=facultyid).first()
@@ -1503,8 +1535,16 @@ class UpdateFaculty(GenericAPIView):
                 else:
                     return Response(response_,status=200)
 
-            facultyobj = employee_records(request).filter(user_type__in=(5, 1, 3), pk=facultyid).first()
+            facultyobj = employee_records(request).filter(employee_types(), pk=facultyid).first()
             if facultyobj is not None: 
+                from .hr import hr_designations, is_hr
+                if org_hr and not is_hr(facultyobj):
+                    return Response({"n": 0, "msg": "Only an existing HR employee can be promoted to organization HR."})
+                if facultyobj.role_code == ORG_HR and not org_hr:
+                    return Response({"n": 0, "msg": "Keep organization HR accounts in the all-colleges workspace."})
+                assigning_hr = data.get("designation") and hr_designations(og_code).filter(pk=data["designation"]).exists()
+                if (assigning_hr or is_hr(facultyobj)) and not is_portal_admin(request.user):
+                    return Response({"n": 0, "msg": "Administrator access is required to manage HR accounts."}, status=403)
                 if not data.get("faculty_sub_role") and data["designation"]:
                     designation = Designation.objects.filter(
                         pk=data["designation"], og_code=og_code, is_active=True,
@@ -1532,9 +1572,9 @@ class UpdateFaculty(GenericAPIView):
                     with transaction.atomic():
                         previous_designation = UserAdmin.objects.select_for_update().get(pk=facultyobj.pk).designation
                         employee = serializer.save()
-                        if new_password:
+                        if org_hr or new_password or employee.designation != previous_designation:
                             UserAdminToken.objects.filter(user_id=str(employee.pk), isActive=True).update(isActive=False)
-                        if employee.designation != previous_designation:
+                        if not org_hr and employee.designation != previous_designation:
                             LeaveDesignationChange.objects.create(
                                 employee_id=employee.pk, previous_designation_id=previous_designation,
                                 effective_date=staff_today(), og_code=employee.og_code, createdBy=str(request.user.id),

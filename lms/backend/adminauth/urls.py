@@ -2,6 +2,7 @@ from . import views
 from . import portal
 from .dashboard import DashboardStatistics
 from .navigation import MyMenu
+from .notifications import MyNotifications
 from .college_masters import OrganizationCollegeMasters, OrganizationMasterCatalog, SharedMasterCatalog
 from .organization_workspace import OrganizationCollegeOptions, OrganizationCollegeAssignments, OrganizationWorkspace
 from django.urls import include, path
@@ -19,6 +20,7 @@ urlpatterns = [
     path('logout',views.UserLogout.as_view(), name='post'),
     path('my-profile', portal.SelfProfile.as_view(), name='my-profile'),
     path('dashboard-statistics', DashboardStatistics.as_view(), name='dashboard-statistics'),
+    path('notifications', MyNotifications.as_view(), name='my-notifications'),
     path('my-menu', MyMenu.as_view(), name='my-menu'),
     path('portal-faculty', portal.PortalFaculty.as_view(), name='portal-faculty'),
     path('change-password', portal.PortalChangePassword.as_view(), name='portal-change-password'),

@@ -23,6 +23,7 @@ from adminauth.models import UserAdmin
 from adminauth.portal import PortalView, is_portal_admin, person_name
 from helpers.college_scope import use_scope
 
+from .policy import payment_on, policy
 from .leave_payments import UNPAID_LEAVE, leave_type_on
 from .models import AttendanceHoliday, FacultyAttendance, FacultySalaryRate, LeaveApplication, LeaveType
 
@@ -323,7 +324,13 @@ def payroll_summary(faculty, month, leave_types=None):
             paid = False if leave_type == UNPAID_LEAVE else paid_by_type.get(leave_type.casefold())
             is_half_day = "half" in leave.day_type.casefold()
             work_credit = Decimal("0.5") if is_half_day and punch and punch.check_in and punch.check_out else Decimal(0)
-            if paid is None:
+            approved = payment_on(leave, day)
+            if approved is not None:
+                days_paid = work_credit + approved
+                status = "Unpaid leave" if not approved else ("Paid leave" if is_half_day or approved == 1 else "Partly paid leave")
+            elif policy(leave_type) == "deduct":
+                status, days_paid = "Unpaid leave", work_credit
+            elif paid is None:
                 unconfigured.add(leave_type)
                 status = "Leave pay setting required"
             elif paid:

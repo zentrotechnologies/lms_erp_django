@@ -87,6 +87,28 @@ class MultiCollegeTests(TestCase):
         self.assertEqual(finished.status_code, 200, finished.data)
         self.assertIsNotNone(home.get(path).data["today_record"]["check_out"])
 
+    def test_leave_review_notification_goes_to_organization_and_home_college_admins(self):
+        menu = MenuDetails.objects.create(menu_path="/admin/leave-management", menu_name="Leave Management")
+        for group in Designation.objects.filter(og_code="MC", role_code__in=("ORG_ADMIN_PORTAL", "COLLEGE_ADMIN_PORTAL")):
+            Permissions.objects.create(role_id=group.pk, menu_id=menu.pk)
+        teacher = self.client_for(self.guest)
+        today = timezone.localdate()
+        AcademicYear.objects.create(
+            og_code="MC", academic_year_name="Current year",
+            start_date=today - timedelta(days=30), end_date=today + timedelta(days=30),
+        )
+        leave = teacher.post("/api/attendance/apply-leave", {
+            "start_date": today.isoformat(), "end_date": today.isoformat(), "reason": "Personal work",
+            "leave_allocations": [{"leave_type": "Unpaid (salary deduction)", "days": 1}],
+        }, format="json")
+        self.assertEqual(leave.data["n"], 1, leave.data)
+
+        inbox = "/api/adminauth/notifications"
+        self.assertEqual(self.client_for(self.host_admin).get(inbox).data["unread_count"], 0)
+        self.assertEqual(self.client_for(self.home_admin).get(inbox).data["unread_count"], 1)
+        row = self.client_for(self.org, self.host).get(inbox).data["data"][0]
+        self.assertEqual((row["destination"], row["college_id"]), ("leave_review", str(self.home.pk)))
+
     def test_department_creation_uses_selected_college(self):
         route = "/api/master/add-department"
         request = {"department_name": "Computer Science", "department_code": "CS"}
@@ -111,7 +133,7 @@ class MultiCollegeTests(TestCase):
         year = AcademicYear.objects.create(
             academic_year_name="Current", og_code="MC", start_date=today - timedelta(days=30), end_date=today + timedelta(days=30),
         )
-        leave = LeaveType.objects.create(og_code="MC", leave_type_name="Casual")
+        leave = LeaveType.objects.create(og_code="MC", leave_type_name="Annual")
         LeaveTypeAllotment.objects.create(og_code="MC", designation_id=designation.id, academic_year_id=year.id, leave_type_id=leave.id, allowed=5)
         scope = {"designation_id": designation.pk, "academic_year_id": year.pk, "leave_type_id": leave.pk, "allowed": 8}
         response = self.client_for(self.home_admin).post("/api/attendance/add-leave-allotment", scope, format="json")
@@ -312,6 +334,108 @@ class MultiCollegeTests(TestCase):
         }, format="json")
         self.assertEqual(linked.data["data"]["local_id"], department.pk)
         self.assertEqual(Department.objects.count(), 1)
+
+    def test_all_colleges_employee_directory_and_college_filter(self):
+        unassigned = self.user("central-office", 5)
+        UserAdmin.objects.filter(pk=self.host_teacher.pk).update(user_type=None)
+        client = self.client_for(self.org)
+        path = "/api/adminauth/faculty-list?include_salary=1"
+        def directory(**headers):
+            response = client.get(path, **headers)
+            self.assertEqual(response.status_code, 200, response.data)
+            return {row["id"]: row["college_name"] for row in response.data["data"]}
+        home = {str(self.home_admin.pk): "Home", str(self.guest.pk): "Home"}
+        host = {str(self.host_admin.pk): "Host", str(self.host_teacher.pk): "Host"}
+        self.assertEqual(directory(HTTP_X_COLLEGE_ID=str(self.home.pk)), home)
+        self.assertEqual(directory(), {**home, **host, str(unassigned.pk): None})
+        self.assertEqual(directory(HTTP_X_COLLEGE_ID=str(self.host.pk)), host)
+        self.assertNotIn(str(self.foreign.pk), directory())
+
+    def test_organization_hr_login_and_leave_scope(self):
+        from adminauth.models import MainRoles, PortalNotification
+        from attendance.models import LeaveApplication
+        from attendance.leave_notifications import notify_leave_office
+        from django.core import mail
+        MainRoles.objects.create(id=5, name="Faculty")
+        designation = Designation.objects.create(og_code="MC", role_code="HR", role_name="HR")
+        menu = MenuDetails.objects.create(menu_path="/admin/leave-management", menu_name="Leave Management")
+        Permissions.objects.create(role_id=designation.pk, menu_id=menu.pk)
+        data = {"first_name": "Office", "last_name": "Employee", "email": "office-hr@example.test",
+                "mobilenumber": "9876543210", "employee_code": "ORG-HR-1", "languages": [],
+                "new_password": "Staff-Campus!4821", "designation": designation.pk, "organization_hr": True}
+        add = "/api/adminauth/add-faculty"
+        self.assertEqual(self.client_for(self.home_admin).post(add, data, format="json").status_code, 403)
+        org = self.client_for(self.org)
+        result = org.post(add, data, format="json")
+        self.assertEqual(result.data["n"], 1, result.data)
+        hr = UserAdmin.objects.get(email=data["email"])
+        self.assertIsNone(hr.college_id)
+        self.assertIsNone(hr.department_id)
+        login = APIClient().post("/api/adminauth/login", {
+            "username": hr.email, "password": data["new_password"], "role": 5, "account_type": "HR",
+        }, format="json")
+        self.assertTrue(login.data["data"]["organization_hr"])
+        self.assertIn("/admin/leave-management", [entry["menu_path"] for entry in login.data["menuItems"]])
+        client = self.client_for(hr)
+        options = client.get("/api/adminauth/organization/college-options")
+        self.assertEqual({row["id"] for row in options.data["data"]}, {self.home.pk, self.host.pk})
+        for user in (self.guest, self.host_teacher, self.foreign):
+            leave = LeaveApplication.objects.create(og_code=user.og_code, college_id=user.college_id,
+                applicant_id=str(user.pk), leave_type="Casual Leave", start_date=timezone.localdate(),
+                end_date=timezone.localdate(), number_of_days=1)
+            with self.captureOnCommitCallbacks(execute=True):
+                notify_leave_office(leave)
+        self.assertEqual(PortalNotification.objects.filter(recipient_id=hr.pk).count(), 2)
+        self.assertEqual(sum(hr.email in msg.bcc for msg in mail.outbox), 2)
+        path = "/api/attendance/leave-list"
+        result = client.post(path, {}, format="json")
+        self.assertEqual({row["college_name"] for row in result.data["data"]}, {"Home", "Host"})
+        self.assertTrue(all(not row["review_stages"] for row in result.data["data"]))
+        self.assertEqual(client.post("/api/attendance/review-leave", {}, format="json").status_code, 403)
+        self.assertEqual(client.get("/api/adminauth/organization/colleges").status_code, 403)
+        filtered = self.client_for(hr, self.host).post(path, {}, format="json")
+        self.assertEqual([row["college_name"] for row in filtered.data["data"]], ["Host"])
+        self.assertEqual(self.client_for(hr, self.external).post(path, {}, format="json").status_code, 403)
+
+    def test_org_admin_hr_employee_requires_selected_college(self):
+        hr = Designation.objects.create(og_code="MC", role_code="HR", role_name="HR")
+        department = Department.objects.create(og_code="MC", college_id=str(self.home.pk), department_name="Office")
+        payload = {"first_name": "HR", "last_name": "Employee", "email": "hr-employee@example.test",
+                   "mobilenumber": "9876543210", "employee_code": "HR-1", "languages": [],
+                   "new_password": "Staff-Campus!4821", "department_id": department.pk, "designation": hr.pk}
+        path = "/api/adminauth/add-faculty"
+        org = self.client_for(self.org)
+        missing = org.post(path, payload, format="json")
+        self.assertEqual(missing.status_code, 400, missing.data)
+        self.assertIn("college", missing.data["msg"])
+        wrong = self.client_for(self.org, self.host).post(path, payload, format="json")
+        self.assertEqual(wrong.status_code, 400, wrong.data)
+        selected = self.client_for(self.org, self.home)
+        created = selected.post(path, payload, format="json")
+        self.assertEqual(created.data["n"], 1, created.data)
+        employee = UserAdmin.objects.get(email=payload["email"])
+        self.assertEqual(employee.college_id, str(self.home.pk))
+        self.assertEqual(employee.faculty_sub_role, "STAFF")
+        payload.pop("new_password")
+        updated = selected.post("/api/adminauth/update-faculty", {
+            **payload, "facultyid": str(employee.pk), "last_name": "Updated",
+        }, format="json")
+        self.assertEqual(updated.data["n"], 1, updated.data)
+        employee.refresh_from_db()
+        self.assertEqual(employee.last_name, "Updated")
+        self.assertEqual(employee.college_id, str(self.home.pk))
+        promote = {**payload, "facultyid": str(employee.pk), "organization_hr": True}
+        path = "/api/adminauth/update-faculty"
+        self.assertEqual(self.client_for(self.home_admin).post(path, promote, format="json").status_code, 403)
+        promoted = selected.post(path, promote, format="json")
+        self.assertEqual(promoted.data["n"], 1, promoted.data)
+        employee.refresh_from_db()
+        self.assertEqual(employee.role_code, "ORG_HR")
+        self.assertIsNone(employee.college_id)
+        self.assertIsNone(employee.department_id)
+        listed = self.client_for(self.org).get("/api/adminauth/faculty-list")
+        self.assertTrue(next(row for row in listed.data["data"] if row["id"] == str(employee.pk))["organization_hr"])
+        self.assertEqual(self.client_for(employee).get("/api/adminauth/organization/college-options").status_code, 200)
 
     def test_college_admin_manages_own_employees_and_keeps_salary_org_only(self):
         client = self.client_for(self.home_admin)

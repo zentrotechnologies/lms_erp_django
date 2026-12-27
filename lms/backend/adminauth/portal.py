@@ -41,6 +41,9 @@ def person_name(user):
 def is_teaching_staff(user, designation=None):
     if not isinstance(user, UserAdmin) or user.role != 5:
         return False
+    from .hr import is_hr
+    if is_hr(user):
+        return False
     if user.faculty_sub_role in ("TEACHER", "HOD"):
         return True
     if user.faculty_sub_role == "STAFF":

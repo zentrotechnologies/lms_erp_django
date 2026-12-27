@@ -90,6 +90,17 @@ def require_workspace_role(request, user):
     if len(parts) < 3 or parts[0] != "api":
         return
     _, module, endpoint, *detail = parts
+    from .hr import is_org_hr
+    if scope and is_org_hr(user):
+        allowed = {
+            "adminauth": {"logout", "my-profile", "my-menu", "change-password", "notifications"},
+            "attendance": {"leave-list", "leave-details", "holiday-list"},
+        }
+        if module == "adminauth" and endpoint == "organization" and detail == ["college-options"]:
+            return
+        if endpoint not in allowed.get(module, set()):
+            raise PermissionDenied("This action is outside the organization HR workspace.")
+        return
     master_changes = (
         module == "course" and endpoint in COURSE_MASTER_APIS
         or module == "master" and endpoint.startswith(("add-", "update-", "delete-", "change-", "set-"))

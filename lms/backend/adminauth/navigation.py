@@ -1,5 +1,6 @@
 from rest_framework.response import Response
 
+from adminauth.hr import is_hr, is_org_hr
 from adminauth.access_policy import HOD_MENUS, college_admin_master_or_employee, department_head, organization_menu
 from helpers.college_scope import current_scope
 
@@ -39,7 +40,8 @@ def granted_menu_items(user):
     scope = current_scope()
     multi_college = bool(scope) or OrganizationCollegeSettings.objects.filter(pk=getattr(user, "og_code", None), enabled=True).exists()
     role = 6 if isinstance(user, Candidate) else user.role
-    hod = department_head(user) if multi_college and role == 5 else False
+    hr = is_hr(user)
+    hod = department_head(user) if multi_college and role == 5 and not hr else False
     group_ids = [designation.id] if designation else []
     hod_group = None
     if hod:
@@ -59,12 +61,16 @@ def granted_menu_items(user):
             and (not organization_menu(by_id[menu_id].menu_path) or
                  role == 3 and college_admin_master_or_employee(by_id[menu_id].menu_path))
             and (role == 3 or (by_id[menu_id].menu_path or "").strip().lower().rstrip("/") not in HOD_MENUS
-                 or hod)
+                 or hod or (hr and (by_id[menu_id].menu_path or "").strip().lower().rstrip("/") == "/admin/leave-management"))
         }
     grants = {
         menu_id for menu_id in grants
         if menu_id in by_id and (by_id[menu_id].menu_path or "").strip().lower().rstrip("/") != "/lms/course-management"
     }
+    if is_org_hr(user):
+        grants = {pk for pk in grants if (by_id[pk].menu_path or "").strip().lower().rstrip("/") in {
+            "/dashboard", "/admin/leave-management", "/my-links/profile", "/my-links/change-password",
+        }}
     visible = set()
     for menu_id in grants:
         chain = set()

@@ -1,4 +1,5 @@
-from .leave_cover import assigned_slot_filter, lecture_faculty
+from .models import BatchTeacher
+from .leave_cover import assigned_slot_filter, teacher_filter, teaches, subject_for_day, covers_for_day
 from .models import VisitingLecture
 import uuid
 from collections import defaultdict
@@ -2661,12 +2662,34 @@ class TemplateSlotEdit(GenericAPIView):
             if faculty_has_slot_conflict(template, slot, faculty, start_clock, end_clock):
                 return respond(0, "This faculty member already has an overlapping timetable slot.")
 
+        current = set(slot.additional_teachers.values_list("faculty_id", flat=True))
+        raw = request_data.get("additional_faculty_ids", list(current) if batch_id else [])
+        if not isinstance(raw, list) or len(raw) > 100 or (raw and (not batch_id or not faculty)):
+            return respond(0, "Choose a batch and lead teacher before adding teachers.")
+        try:
+            team = {str(uuid.UUID(str(key))) for key in raw}
+        except ValueError:
+            return respond(0, "Invalid batch teacher.")
+        team.discard(faculty)
+        if team:
+            allocated = FacultyCourseAllocation.objects.filter(
+                academic_year_id=template.academic_year_id, course_id=template.course_id,
+                semester_id=template.semester_id, class_id=template.class_group_id, isActive=True,
+                og_code=org, faculty_id__in=team,
+            ).values_list("faculty_id", flat=True)
+            active = UserAdmin.objects.select_for_update().filter(
+                pk__in=team, role=5, og_code=org, isActive=True, deactivate=False,
+            ).order_by("id")
+            if team != {str(member.pk) for member in active} or team != set(allocated):
+                return respond(0, "Choose active teachers assigned to this class and semester.")
+            if any(faculty_has_slot_conflict(template, slot, key, start_clock, end_clock) for key in team):
+                return respond(0, "A selected batch teacher has an overlapping lecture.")
         saved = LectureEntry.objects.filter(timetable_slot_id=slot.id, isActive=True, og_code=org).exists()
         if saved and (
             subject != (slot.subject_id or "") or faculty != (slot.faculty_id or "")
             or start_clock != optional_period_time(slot.start_time) or end_clock != optional_period_time(slot.end_time)
             or lecture_type != slot.lecture_type.upper() or entry_for != str(slot.entry_for or "lecture").lower()
-            or batch_id != slot.batch_id
+            or batch_id != slot.batch_id or current != team
         ):
             return respond(0, "Lectures have been recorded for this slot, so its scheduling and batch details are locked.")
 
@@ -2678,6 +2701,9 @@ class TemplateSlotEdit(GenericAPIView):
         slot.updatedAt = timezone.now()
         slot.updatedBy = str(request.user.id)
         slot.save()
+        if current != team:
+            slot.additional_teachers.all().delete()
+            BatchTeacher.objects.bulk_create([BatchTeacher(slot=slot, faculty_id=key) for key in team])
         return respond(1, "Template lecture updated successfully", {
             **TimetableSlotSerializer(slot).data,
             "template_id": template.id, "lecture_day": slot.day_of_week, "lecture_no": slot.period_number,
@@ -2693,8 +2719,8 @@ def faculty_has_slot_conflict(template, slot, faculty_id, start, end):
 
     existing_slots = TimetableSlot.objects.filter(
         timetable_template_id__in=overlapping_templates.values("id"), day_of_week=slot.day_of_week,
-        faculty_id=faculty_id, isActive=True, og_code=template.og_code,
-    ).exclude(pk=slot.pk)
+        isActive=True, og_code=template.og_code,
+    ).filter(teacher_filter(faculty_id)).exclude(pk=slot.pk)
     for other_start, other_end in existing_slots.values_list("start_time", "end_time"):
         other_start, other_end = optional_period_time(other_start), optional_period_time(other_end)
         if other_start and other_end and other_start < end and start < other_end:
@@ -2751,6 +2777,7 @@ class TemplateSlotDetails(GenericAPIView):
                 "entry_for": slot_obj.entry_for,
                 "lecture_type": slot_obj.lecture_type,
                 "batch_id": slot_obj.batch_id,
+                "additional_faculty_ids": list(slot_obj.additional_teachers.values_list("faculty_id", flat=True)),
             }
         }
 
@@ -3262,6 +3289,13 @@ class TemplateDetails(GenericAPIView):
         batch_names = dict(PracticalBatch.objects.filter(
             id__in={slot.batch_id for slot in slot_list if slot.batch_id}, og_code=template_obj.og_code,
         ).values_list("id", "name"))
+        extra_names = {}
+        team_rows = list(BatchTeacher.objects.filter(slot_id__in=[slot.pk for slot in slot_list]).values_list("slot_id", "faculty_id"))
+        members = {str(member.pk): person_name(member) for member in UserAdmin.objects.filter(
+            pk__in=[key for _, key in team_rows], og_code=request.user.og_code)}
+        for pk, key in team_rows:
+            if key in members:
+                extra_names.setdefault(pk, []).append(members[key])
         for slot in slot_list:
             subject_obj = subject_map.get(normalize_subject_id(slot.subject_id))
             faculty_name = ""
@@ -3280,7 +3314,7 @@ class TemplateDetails(GenericAPIView):
                 "subject_id": slot.subject_id,
                 "subject_name": subject_obj.subject_name if subject_obj else "",
                 "faculty_id": slot.faculty_id,
-                "faculty_name": faculty_name,
+                "faculty_name": ", ".join(filter(None, [faculty_name, *extra_names.get(slot.pk, [])])),
                 "room_number": slot.room_number,
                 "batch_id": slot.batch_id,
                 "batch_name": batch_names.get(slot.batch_id, ""),
@@ -3428,7 +3462,8 @@ class TemplateValidity(GenericAPIView):
         template.effective_from, template.effective_to = start, end
         for slot in slots.exclude(faculty_id=""):
             slot_start, slot_end = optional_period_time(slot.start_time), optional_period_time(slot.end_time)
-            if slot_start and slot_end and faculty_has_slot_conflict(template, slot, slot.faculty_id, slot_start, slot_end):
+            members = [slot.faculty_id, *slot.additional_teachers.values_list("faculty_id", flat=True)]
+            if slot_start and slot_end and any(faculty_has_slot_conflict(template, slot, key, slot_start, slot_end) for key in members):
                 return Response({"n": 0, "msg": "The new dates would create overlapping faculty lectures."}, status=400)
         template.updatedAt = timezone.now()
         template.updatedBy = str(request.user.id)
@@ -3690,7 +3725,9 @@ class AvailableFacultyListByTimeSlotSubject(GenericAPIView):
             candidate_id = str(candidate.id)
             if slot and start and end and start < end and faculty_has_slot_conflict(template_obj, slot, candidate_id, start, end):
                 continue
-            data.append({"id": candidate_id, "name": person_name(candidate)})
+            data.append({"id": candidate_id, "name": person_name(candidate),
+                         "class_teacher": allocations.filter(faculty_id=candidate_id, class_id=class_group_id,
+                                                             semester_id=semester_id).exists()})
         response_={
                     "n": 1,
                     "msg": 'Faculty list found successfully',
@@ -3781,7 +3818,9 @@ class GetFacultyLecturesForTheDay(GenericAPIView):
         )
         slots = TimetableSlot.objects.filter(
             assigned_slot_filter(og_code, lecture_date, faculty_id),
-            timetable_template_id__in=templates.values('id'), subject_id=str(subject_id),
+            Q(pk__in=covers_for_day(og_code, lecture_date).filter(subject_id=subject_id).values("slot_id")) |
+            (Q(subject_id=str(subject_id)) & ~Q(pk__in=covers_for_day(og_code, lecture_date).exclude(slot_id=None).values("slot_id"))),
+            timetable_template_id__in=templates.values('id'),
             day_of_week=lecture_date.weekday(), isActive=True, og_code=og_code,
         ).order_by('period_number', 'id')
         entries = dict(LectureEntry.objects.filter(
@@ -3796,6 +3835,7 @@ class GetFacultyLecturesForTheDay(GenericAPIView):
         subject_name = Subject.objects.filter(pk=subject_id, og_code=og_code, isActive=True).values_list('subject_name', flat=True).first()
         data = TimetableSlotSerializer(slots, many=True).data
         for slot in data:
+            slot['subject_id'] = str(subject_id)
             slot['subject_name'] = subject_name or ''
             slot['lecture_entry_id'] = entries.get(slot['id'])
             slot['executed_unit_ids'] = executed_units.get(slot['lecture_entry_id'], [])
@@ -3925,14 +3965,13 @@ class SaveNewLectureEntry(LectureEntryResponseView):
                     TimetableSlot.objects.select_for_update()
                     .filter(
                         id=values["timetable_slot_id"],
-                        subject_id=str(values["subject_id"]),
                         isActive=True,
                         og_code=og_code,
                     )
                     .first()
                 )
 
-                if slot is None or lecture_faculty(slot, lecture_date) != faculty_id:
+                if slot is None or not teaches(slot, lecture_date, faculty_id) or subject_for_day(slot, lecture_date) != str(values["subject_id"]):
                     raise ValueError(
                         "Timetable lecture not found for this faculty "
                         "and subject."
@@ -3983,7 +4022,7 @@ class SaveNewLectureEntry(LectureEntryResponseView):
                     .filter(
                         **scope,
                         subject_id=values["subject_id"],
-                        prepared_by=str(slot.faculty_id),
+                        prepared_by=faculty_id,
                         isActive=True,
                         og_code=og_code,
                     )
@@ -4342,7 +4381,8 @@ class GetStidentsListForTheLecture(GenericAPIView):
                 request, 0, "This lecture is not assigned to anyone."
             )
 
-        if not register_entry and lecture_faculty(slot, lecture_date) != faculty_id:
+        slot.subject_id = subject_for_day(slot, lecture_date)
+        if not register_entry and not teaches(slot, lecture_date, faculty_id):
             return self._respond(
                 request, 0, "This lecture is not assigned to you."
             )
@@ -4600,33 +4640,32 @@ class ExecutedLectureEntryList(GenericAPIView):
         tenant_classes = ClassGroup.objects.filter(og_code=og_code)
         tenant_courses = Course.objects.filter(og_code=og_code)
 
-        if "subject_id" in filters or "lecture_type" in filters:
-            matching_slots = tenant_slots
-            if "subject_id" in filters:
-                matching_slots = matching_slots.filter(
-                    subject_id=str(filters["subject_id"])
-                )
-
-            if "lecture_type" in filters:
-                matching_slots = matching_slots.filter(lecture_type__iexact=filters["lecture_type"])
-
-
-            lectures = lectures.filter(
-                timetable_slot_id__in=matching_slots.values_list(
-                    "id", flat=True
-                )
-            )
+        from attendance.models import LeaveAdjacentLecture
+        from django.db.models.functions import Coalesce
+        override = LeaveAdjacentLecture.objects.filter(
+            og_code=og_code, slot_id=OuterRef("timetable_slot_id"), lecture_date=OuterRef("lecture_date"),
+            status="RESCHEDULED", isActive=True, subject_id__isnull=False,
+        ).values("subject_id")[:1]
+        original = tenant_slots.filter(id=OuterRef("timetable_slot_id")).values("subject_id")[:1]
+        lectures = lectures.annotate(register_subject_id=Coalesce(
+            Cast(Subquery(override), output_field=CharField()), Subquery(original), output_field=CharField(),
+        ))
+        if "subject_id" in filters:
+            lectures = lectures.filter(register_subject_id=str(filters["subject_id"]))
+        if "lecture_type" in filters:
+            lectures = lectures.filter(timetable_slot_id__in=tenant_slots.filter(
+                lecture_type__iexact=filters["lecture_type"]).values("id"))
         if search := filters.get("search"):
             subject_matches = tenant_subjects.filter(subject_name__icontains=search)
             subject_matches = subject_matches.annotate(
                 slot_subject_id=Cast("id", output_field=CharField())
             )
             searched_slots = tenant_slots.filter(
-                Q(subject_id__in=subject_matches.values("slot_subject_id"))
-                | Q(lecture_type__icontains=search)
+                Q(lecture_type__icontains=search)
             )
             lectures = lectures.filter(
-                Q(timetable_slot_id__in=searched_slots.values("id"))
+                Q(register_subject_id__in=subject_matches.values("slot_subject_id"))
+                | Q(timetable_slot_id__in=searched_slots.values("id"))
                 | Q(course_id__in=tenant_courses.filter(course_name__icontains=search).values("id"))
                 | Q(class_id__in=tenant_classes.filter(class_name__icontains=search).values("id"))
                 | Q(teaching_method__icontains=search)
@@ -4641,12 +4680,10 @@ class ExecutedLectureEntryList(GenericAPIView):
             lectures = lectures.annotate(register_sort_name=Subquery(class_name))
             ordering = ("register_sort_name", *ordering)
         elif sort == "subject":
-            slot_subject = tenant_slots.filter(id=OuterRef("timetable_slot_id")).values("subject_id")[:1]
             subject_name = tenant_subjects.annotate(
                 slot_subject_id=Cast("id", output_field=CharField())
             ).filter(slot_subject_id=OuterRef("register_subject_id")).values("subject_name")[:1]
             lectures = lectures.annotate(
-                register_subject_id=Subquery(slot_subject),
                 register_sort_name=Subquery(subject_name),
             )
             ordering = ("register_sort_name", *ordering)
@@ -4711,14 +4748,7 @@ class ExecutedLectureEntryList(GenericAPIView):
             )
         }
 
-        # Subject IDs on slots are strings; Subject.id is numeric.
-        subject_ids = set()
-
-        for slot in slots.values():
-            try:
-                subject_ids.add(int(slot.subject_id))
-            except (TypeError, ValueError):
-                continue
+        subject_ids = {int(row.register_subject_id) for row in lecture_list if str(row.register_subject_id).isdigit()}
 
         subjects = {
             str(obj.id): obj.subject_name
@@ -4749,11 +4779,7 @@ class ExecutedLectureEntryList(GenericAPIView):
 
         for lecture in lecture_list:
             slot = slots.get(lecture.timetable_slot_id)
-            subject_id = (
-                str(slot.subject_id)
-                if slot and slot.subject_id not in (None, "")
-                else None
-            )
+            subject_id = lecture.register_subject_id
             lecture_executions = executions_by_lecture[lecture.id]
             lesson_plan_units = []
             for execution in lecture_executions:

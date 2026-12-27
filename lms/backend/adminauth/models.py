@@ -264,3 +264,21 @@ class CollegeCourses(TrackingModel):
     department_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     college_id = models.CharField(max_length=255, null=True, blank=True, db_index=True)
     og_code = models.CharField(max_length=150, null=True, blank=True)
+
+class PortalNotification(models.Model):
+    og_code = models.CharField(max_length=150)
+    recipient_id = models.UUIDField()
+    recipient_kind = models.CharField(max_length=12)
+    college_id = models.CharField(max_length=255, null=True)
+    destination = models.CharField(max_length=24)
+    title = models.CharField(max_length=150)
+    message = models.CharField(max_length=300)
+    created_at = models.DateTimeField(auto_now_add=True)
+    read_at = models.DateTimeField(null=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=("og_code", "recipient_kind", "recipient_id", "-id"), name="portal_notice_inbox_idx"),
+            models.Index(fields=("og_code", "recipient_kind", "recipient_id"), condition=models.Q(read_at__isnull=True),
+                         name="portal_notice_unread_idx"),
+        ]

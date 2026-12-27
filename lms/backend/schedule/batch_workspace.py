@@ -68,6 +68,29 @@ class PracticalBatches(PortalView):
     def post(self, request):
         scope = self.scope(request, request.data, lock=True)
         batches = PracticalBatch.objects.filter(**scope, isActive=True)
+        if "batch_count" in request.data:
+            students = list(self.students(scope))
+            count = serializers.IntegerField(min_value=1, max_value=min(500, len(students))).run_validation(request.data["batch_count"])
+            groups = list(batches.order_by("name", "id"))
+            if count < len(groups):
+                raise serializers.ValidationError({"msg": "Choose at least the existing batch count to preserve assigned batches."})
+            number = 1
+            while len(groups) < count:
+                name = f"Batch {number}"
+                number += 1
+                if not PracticalBatch.objects.filter(**scope, name__iexact=name).exists():
+                    groups.append(PracticalBatch.objects.create(**scope, name=name, createdBy=str(request.user.id)))
+            import re
+            def roll(student):
+                parts = re.split(r"(\d+)", str(student.roll_number or "").lower())
+                return (not student.roll_number, [int(x) if x.isdigit() else x for x in parts], str(student.id))
+            ordered = sorted(students, key=roll)
+            for group in groups:
+                group.student_ids = []
+            for index, student in enumerate(ordered):
+                groups[index * count // len(ordered)].student_ids.append(str(student.id))
+            PracticalBatch.objects.bulk_update(groups, ["student_ids"])
+            return Response({"n": 1, "msg": "Students divided evenly by roll number."})
         if "name" in request.data:
             name = serializers.CharField(max_length=100).run_validation(request.data.get("name"))
             if batches.filter(name__iexact=name).exists():

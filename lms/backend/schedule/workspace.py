@@ -43,11 +43,18 @@ class MyTimetable(PortalView):
             Q(effective_to__isnull=True) | Q(effective_to__gte=dates[0]),
             isActive=True, og_code=org, **scope,
         ).in_bulk()
-        covers = dict(((slot, day), substitute) for slot, day, substitute in LeaveAdjacentLecture.objects.filter(
-            og_code=org, lecture_date__range=(dates[0], dates[-1]), status="RESCHEDULED", isActive=True,
-        ).values_list("slot_id", "lecture_date", "adjacent_faculty_id"))
+        from .leave_cover import teacher_filter
+        from .models import BatchTeacher
+        adjustments = list(LeaveAdjacentLecture.objects.filter(
+            Q(status="RESCHEDULED") | Q(status="ACCEPTED", adjacent_faculty_id=faculty if student is None else ""),
+            og_code=org, lecture_date__range=(dates[0], dates[-1]), isActive=True,
+        ))
+        tentative = {(row.slot_id, row.lecture_date) for row in adjustments if row.status == "ACCEPTED"}
+        covers = {(row.slot_id, row.lecture_date): row.adjacent_faculty_id for row in adjustments}
+        replacements = {(row.slot_id, row.lecture_date): str(row.subject_id) for row in adjustments if row.subject_id}
+        absent = {(row.slot_id, row.lecture_date, row.primary_faculty_id) for row in adjustments}
         covered_ids = {slot for (slot, _), substitute in covers.items() if substitute == faculty}
-        visibility = Q(faculty_id=faculty) | Q(pk__in=covered_ids)
+        visibility = teacher_filter(faculty) | Q(pk__in=covered_ids)
         batches = {}
         if student is not None:
             class_scope = {**scope, "class_id": scope["class_group_id"]}
@@ -78,8 +85,11 @@ class MyTimetable(PortalView):
             known = {slot.pk for slot in slots}
             slots.extend(slot for slot in extra if slot.pk not in known and slot.timetable_template_id in templates)
         colleges = {str(key): name for key, name in College.objects.filter(og_code=org).values_list("id", "college_name")}
+        teams = {}
+        for pk, member in BatchTeacher.objects.filter(slot_id__in=[slot.id for slot in slots]).values_list("slot_id", "faculty_id"):
+            teams.setdefault(pk, set()).add(member)
         subjects = {str(key): value for key, value in Subject.objects.filter(
-            pk__in={int(slot.subject_id) for slot in slots if str(slot.subject_id).isdigit()},
+            pk__in={int(slot.subject_id) for slot in slots if str(slot.subject_id).isdigit()} | {int(value) for value in replacements.values()},
             og_code=org, isActive=True,
         ).values_list("id", "subject_name")}
         classes = dict(ClassGroup._base_manager.filter(
@@ -97,7 +107,7 @@ class MyTimetable(PortalView):
         ).values_list("timetable_slot_id", "lecture_date", "id"))
         lecturers = {}
         if student is not None:
-            staff_ids = {slot.faculty_id for slot in slots} | set(covers.values()) | {item.faculty_id for item in by_slot_day.values()}
+            staff_ids = {slot.faculty_id for slot in slots} | set().union(*teams.values()) | set(covers.values()) | {item.faculty_id for item in by_slot_day.values()}
             lecturer_ids = []
             for key in staff_ids:
                 try:
@@ -111,21 +121,28 @@ class MyTimetable(PortalView):
             day = dates[slot.day_of_week]
             guest = by_slot_day.get((slot.id, day))
             lecturer = guest.faculty_id if guest else covers.get((slot.id, day), str(slot.faculty_id))
-            if student is None and lecturer != faculty:
+            members = {str(slot.faculty_id)} | teams.get(slot.id, set())
+            members = {member for member in members if (slot.id, day, member) not in absent}
+            members.add(lecturer)
+            if guest:
+                members = {lecturer}
+            subject = replacements.get((slot.id, day), slot.subject_id)
+            if student is None and faculty not in members:
                 continue
             if ((template.effective_from and day < template.effective_from)
                     or (template.effective_to and day > template.effective_to)
-                    or slot.subject_id not in subjects):
+                    or subject not in subjects):
                 continue
             rows.append({
+                "pending_approval": (slot.id, day) in tentative,
                 "timetable_slot_id": slot.id, "period": slot.period_number, "date": day.isoformat(),
                 "start_time": slot.start_time, "end_time": slot.end_time, "type": slot.lecture_type, "room": slot.room_number,
                 "academic_year_id": template.academic_year_id, "semester_id": template.semester_id,
-                "course_id": template.course_id, "class_id": template.class_group_id, "subject_id": int(slot.subject_id),
-                "subject": subjects[slot.subject_id], "course": courses.get(template.course_id),
+                "course_id": template.course_id, "class_id": template.class_group_id, "subject_id": int(subject),
+                "subject": subjects[subject], "course": courses.get(template.course_id),
                 "class_name": classes.get(template.class_group_id), "semester": semesters.get(template.semester_id),
                 "lecture_entry_id": saved.get((slot.id, day)),
-                "lecturer": lecturers.get(lecturer), "batch": batches.get(slot.batch_id),
+                "lecturer": ", ".join(sorted(lecturers[key] for key in members if lecturers.get(key))) or None, "batch": batches.get(slot.batch_id),
                 "guest_assignment_id": guest.id if guest else None,
                 "host_college": colleges.get(guest.host_college_id) if guest else None,
             })

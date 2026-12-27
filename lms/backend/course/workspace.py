@@ -1,9 +1,12 @@
-from django.db.models import Exists, OuterRef, Q
+from django.db import transaction
+from django.db.models import CharField, Exists, OuterRef, Q, Value
+from django.db.models.functions import Cast, Replace
 from django.http import FileResponse
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.response import Response
 
+from adminauth.models import PortalNotification
 from adminauth.portal import PortalView, is_portal_admin
 from candidate.models import Candidate
 from helpers.validations import CustomPagination
@@ -38,6 +41,27 @@ MATERIAL_SCOPE = {
     "semester_id": (Semester, "semester_name"),
     "subject_id": (Subject, "subject_name"),
 }
+
+
+def notify_material_published(material):
+    if material.visibility not in ("ALL", "STUDENT", "CLASS"):
+        return
+    scope = {"og_code": material.og_code, "college_id": material.college_id}
+    allocations = StudentSubjectAllocation._base_manager.filter(
+        **scope, isActive=True, **{key: getattr(material, key) for key in MATERIAL_SCOPE},
+    )
+    # UUID storage differs between PostgreSQL and SQLite. Allocations keep IDs as text.
+    assigned = allocations.order_by().annotate(student_key=Replace("student_id", Value("-"), Value("")))
+    recipients = Candidate._base_manager.filter(**scope, isActive=True).annotate(
+        student_key=Replace(Cast("pk", CharField()), Value("-"), Value("")),
+    ).filter(student_key__in=assigned.values("student_key")).values_list("pk", flat=True)
+    PortalNotification.objects.bulk_create([
+        PortalNotification(
+            **scope, recipient_id=student_id, recipient_kind="student", destination="materials",
+            title="New study material", message="Open Study Materials to see resources for your assigned subjects.",
+        )
+        for student_id in recipients
+    ], batch_size=500)
 
 
 class StudyMaterialLibrary(PortalView):
@@ -114,16 +138,21 @@ class DownloadStudyMaterial(PortalView):
 
 
 class MaterialPublication(PortalView):
+    @transaction.atomic
     def post(self, request, material_id):
         user = request.user
         if isinstance(user, Candidate):
             return Response({"n": 0, "msg": "Faculty or administrator access required."}, status=403)
         published = serializers.BooleanField().run_validation(request.data.get("published"))
         materials = visible_materials(user).filter(pk=material_id)
-        updated = materials.update(
-            is_published=published, published_at=timezone.now() if published else None,
-            updatedAt=timezone.now(), updatedBy=str(user.id),
-        )
-        if not updated:
+        material = materials.select_for_update().first()
+        if not material:
             return Response({"n": 0, "msg": "Study material not found."}, status=404)
+        if material.is_published != published:
+            materials.update(
+                is_published=published, published_at=timezone.now() if published else None,
+                updatedAt=timezone.now(), updatedBy=str(user.id),
+            )
+            if published:
+                notify_material_published(material)
         return Response({"n": 1, "msg": "Study material published." if published else "Study material unpublished."})

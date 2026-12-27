@@ -6,6 +6,7 @@ from django.db.models import Q
 from master.models import AcademicYear
 
 from .leave_payments import UNPAID_LEAVE, leave_segments
+from .policy import policy, policy_error, casual_usage, earned, july, history
 from .models import LeaveApplication, LeaveDesignationChange, LeaveType, LeaveTypeAllotment
 from .staff_workspace import staff_today
 
@@ -80,6 +81,27 @@ def leave_balances(employee, year, exclude_leave=None):
                 "academic_year_id": entry.id, "designation_id": designation,
             })
         previous = {row["leave_type_id"]: row["remaining_after_approved"] for row in results}
+    results = [row for row in results if not policy(row["leave_type"])]
+    today = staff_today()
+    as_of = min(max(today, year.start_date), year.end_date)
+    used = casual_usage(history(employee, july(as_of), as_of, exclude_leave))
+    spent = sum(value for day, value in used.items() if july(as_of) <= day <= as_of)
+    for key, label in (("casual", "Casual Leave"), ("medical", "Medical Leave"), ("deduct", "Paid Leave")):
+        kind = next((item for item in types.values() if policy(item.leave_type_name) == key), None)
+        allowed = earned(as_of) if key == "casual" else (1 if key == "medical" else 0)
+        carried = 0
+        planned = 0
+        if key == "casual":
+            prior = sum(value for day, value in used.items() if july(as_of) <= day < as_of.replace(day=1))
+            carried = max(0, allowed - 2 - prior)
+            allowed = 2
+            planned = spent - prior
+        if key == "medical":
+            planned = int(bool(policy_error(employee, label, as_of, as_of, 3, exclude_leave)))
+        results.append(dict(leave_type_id=kind.id if kind else None, leave_type=kind.leave_type_name if kind else label,
+                            units="requests" if key == "medical" else "days", is_paid=key != "deduct",
+                            allowed=allowed, planned=planned, opening_balance=0, carried_forward=carried,
+                            available=max(0, allowed + carried - planned), academic_year_id=year.pk))
     return results
 
 
@@ -90,6 +112,8 @@ def validate_leave_balance(employee, leave_type, start, end, day_type, exclude_l
     ).exclude(pk=exclude_leave)
     if overlap.exists():
         return "You already have an approved or pending application for these dates."
+    if isinstance(leave_type, str) and policy(leave_type):
+        return policy_error(employee, leave_type, start, end, leave_days(start, end, day_type), exclude_leave)
     cursor = start
     for year in leave_years(employee.og_code).filter(start_date__lte=end, end_date__gte=start):
         if year.start_date > cursor:

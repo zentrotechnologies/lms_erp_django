@@ -28,7 +28,8 @@ class CollegeFields(serializers.ModelSerializer):
 
 class OrganizationCollegeOptions(PortalView):
     def get(self, request):
-        if not isinstance(request.user, UserAdmin) or request.user.role != 2:
+        from .hr import is_org_hr
+        if not isinstance(request.user, UserAdmin) or (request.user.role != 2 and not is_org_hr(request.user)):
             raise PermissionDenied("Organization Admin access is required.")
         colleges = College.objects.filter(
             og_code=request.user.og_code, isActive=True, status=True,
@@ -166,7 +167,7 @@ class OrganizationCollegeAssignments(OrganizationWorkspace):
         faculty = []
         for member in UserAdmin._base_manager.filter(
             og_code=self.org, role=5, isActive=True, deactivate=False,
-        ).order_by("first_name", "last_name", "id"):
+        ).exclude(role_code="ORG_HR").order_by("first_name", "last_name", "id"):
             home = names.get(int(member.college_id)) if (member.college_id or "").isascii() and member.college_id.isdecimal() else None
             name = person_name(member)
             faculty.append({"id": str(member.pk), "name": name, "college_id": member.college_id,
@@ -246,7 +247,7 @@ class OrganizationCollegeAssignments(OrganizationWorkspace):
         member_id = serializers.UUIDField().run_validation(request.data.get("faculty_id"))
         member = UserAdmin._base_manager.select_for_update().filter(
             pk=member_id, og_code=self.org, role=5, isActive=True, deactivate=False,
-        ).first()
+        ).exclude(role_code="ORG_HR").first()
         if not member:
             raise NotFound("Faculty member not found in this organization.")
         target = str(college.pk)
