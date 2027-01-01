@@ -161,6 +161,7 @@ class MockExamCandidateResultAnswer(TrackingModel):
 
 
 class OnlineExam(models.Model):
+    mandatory = models.PositiveIntegerField(default=0)
     paper = models.OneToOneField(ExamSet, on_delete=models.PROTECT)
     subject_id = models.BigIntegerField()
     opens = models.DateTimeField()
@@ -180,3 +181,16 @@ class OnlineAttempt(models.Model):
 
     class Meta:
         unique_together = (("exam", "student_id"),)
+
+
+class SavedPaper(models.Model):
+    minutes = models.PositiveIntegerField(default=0)
+    mandatory = models.PositiveIntegerField(default=0)
+    passing = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    owner_id = models.UUIDField(db_index=True)
+    og_code = models.CharField(max_length=150)
+    college_id = models.CharField(max_length=255, null=True)
+    course_id = models.BigIntegerField()
+    subject_id = models.BigIntegerField()
+    name = models.CharField(max_length=255)
+    questions = models.JSONField()
